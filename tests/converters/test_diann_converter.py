@@ -7,14 +7,13 @@ correct schemas and plausible values.
 
 import re
 from pathlib import Path
-from unittest.mock import Mock
 
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from tests.conftest import assert_pg_table_wellformed
+from tests.conftest import assert_pg_table_wellformed, read_view_table
 from tests.converters.pg_ids_roundtrip import assert_softlink_valid, open_converted, pg_ids_by_sequence
 
 EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples" / "diann" / "small"
@@ -179,18 +178,16 @@ def _converted_output(tmp_path_factory):
 def _feature_table(converted_output):
     """Read the feature.parquet produced by the converter."""
     path = converted_output / "diann_test.feature.parquet"
-    if not path.exists():
-        pytest.skip("feature.parquet was not produced")
-    return pq.read_table(str(path))
+    assert path.exists(), "feature.parquet was not produced"
+    return read_view_table(str(path))
 
 
 @pytest.fixture(scope="module")
 def pg_table(converted_output):
     """Read the pg.parquet produced by the converter."""
     path = converted_output / "diann_test.pg.parquet"
-    if not path.exists():
-        pytest.skip("pg.parquet was not produced")
-    return pq.read_table(str(path))
+    assert path.exists(), "pg.parquet was not produced"
+    return read_view_table(str(path))
 
 
 # ---------------------------------------------------------------------------
@@ -238,6 +235,19 @@ class TestDiaNNFeatureConversion:
         errors = FeatureSchema.validate(feature_table)
         assert not errors, f"Schema validation errors: {errors}"
 
+    def test_ion_mobility_is_null_for_data_without_ion_mobility(self, feature_table):
+        """The PXD019909 report has no ion mobility: IM, iIM, Predicted.IM and Predicted.iIM are 0 on every row."""
+        assert feature_table.column("ion_mobility").null_count == feature_table.num_rows
+        cv_names = {entry["cv_name"] for row in feature_table.column("cv_params").to_pylist() for entry in row or []}
+        assert cv_names.isdisjoint({"iim", "predicted_im", "predicted_iim"})
+
+    def test_quantity_quality_is_written_once_as_a_score(self, feature_table):
+        """Quantity.Quality is the score diann_quantity_quality, not also a cv_params string."""
+        scores = {entry["score_name"] for row in feature_table.column("additional_scores").to_pylist() for entry in row or []}
+        cv_names = {entry["cv_name"] for row in feature_table.column("cv_params").to_pylist() for entry in row or []}
+        assert "diann_quantity_quality" in scores
+        assert "precursor_quantification_score" not in cv_names
+
     def test_mass_error_ppm_is_null_without_a_measured_mz(self, feature_table):
         """Null only when there is nothing to measure (bigbio/qpx#298).
 
@@ -262,15 +272,33 @@ class TestDiaNNFeatureConversion:
                 assert e is not None, "both m/z present but no mass error emitted"
                 assert abs(e - (o - c) / c * 1e6) < 0.5, f"{e} does not match the spec formula"
 
-    def test_precursor_qvalue_stays_in_additional_scores(self, feature_table):
+    def test_precursor_qvalue_moves_to_typed_column(self, feature_table):
         """DIA-NN Q.Value is not mislabeled as a peptide-level q-value."""
         assert all(value is None for value in feature_table.column("peptide_qvalue").to_pylist())
 
-        for scores in feature_table.column("additional_scores").to_pylist():
+        for value, scores in zip(
+            feature_table.column("precursor_qvalue").to_pylist(), feature_table.column("additional_scores").to_pylist()
+        ):
             by_name = {score["score_name"]: score["score_value"] for score in scores}
             assert "qvalue" not in by_name
-            value = by_name["precursor_qvalue"]
+            assert "precursor_qvalue" not in by_name
             assert 0.0 <= value <= 1.0, f"q-value out of range: {value}"
+
+
+def test_plexdia_channel_details_prefer_the_channel_q_value(tmp_path):
+    from qpx.converters.diann.feature_adapter import DiannFeatureAdapter
+
+    report_path, _, sdrf_path = _write_plexdia_inputs(tmp_path)
+    report = pd.read_csv(report_path, sep="\t")
+    report["Channel.Q.Value"] = [0.2, 0.3]
+    report["Channel.Evidence"] = [1.5, 2.5]
+    report.to_csv(report_path, sep="\t", index=False)
+    output_path = tmp_path / "plexdia.feature.parquet"
+    with DiannFeatureAdapter() as adapter:
+        adapter.convert(diann_report=str(report_path), output_path=str(output_path), sdrf_path=str(sdrf_path))
+
+    [row] = pq.read_table(output_path).to_pylist()
+    assert [(e["label"], e["qvalue"], e["evidence"]) for e in row["channel_details"]] == [("H", 0.3, 2.5), ("L", 0.2, 1.5)]
 
 
 def test_plexdia_feature_collapses_channels_into_one_row(tmp_path):
@@ -287,13 +315,17 @@ def test_plexdia_feature_collapses_channels_into_one_row(tmp_path):
             qvalue_threshold=0.01,
         )
 
-    rows = pq.read_table(output_path).to_pylist()
+    rows = read_view_table(output_path).to_pylist()
     assert len(rows) == 1
     assert rows[0]["run_file_name"] == "run_A"
     assert {entry["label"]: entry["intensity"] for entry in rows[0]["intensities"]} == {"L": 100.0, "H": 200.0}
     assert rows[0]["peptide_qvalue"] is None
     scores = {entry["score_name"]: entry["score_value"] for entry in rows[0]["additional_scores"]}
-    assert scores["precursor_qvalue"] == pytest.approx(0.002)
+    assert rows[0]["precursor_qvalue"] == pytest.approx(0.002)
+    assert "precursor_qvalue" not in scores
+    assert rows[0]["representative_label"] == "L"
+    assert [(entry["label"], entry["qvalue"]) for entry in rows[0]["channel_details"]] == [("H", 0.003), ("L", 0.002)]
+    assert rows[0]["channel_details"][0]["rt"] == rows[0]["rt"]
 
 
 # ---------------------------------------------------------------------------
@@ -367,7 +399,7 @@ def test_plexdia_pg_quantification_method_matches_each_channel(tmp_path, fallbac
             sdrf_path=str(sdrf_path),
         )
 
-    rows = pq.read_table(output_path).to_pylist()
+    rows = read_view_table(output_path).to_pylist()
     expected_intensities = {"L": 1000.0, "H": 2000.0}
     expected_intensities[fallback_channel] = {"L": 900.0, "H": 1800.0}[fallback_channel]
     assert len(rows) == 2
@@ -631,15 +663,15 @@ def _pg_rows_single_run(
             output_path=str(output_path),
             qvalue_threshold=qvalue_threshold,
         )
-    return pq.read_table(output_path).to_pylist()
+    return read_view_table(output_path).to_pylist()
 
 
-def test_diann_pg_qvalue_filter_excludes_subthreshold_groups(tmp_path):
-    """PG view must drop protein groups above the PG q-value threshold.
+def test_diann_pg_threshold_keeps_groups_above_pg_qvalue(tmp_path):
+    """The threshold filters precursors, never protein-group q-values.
 
-    Regression for bigbio/qpx#241: the pg WHERE clause filtered nothing, so every
-    protein group was emitted regardless of PG-level FDR, inflating gene/protein
-    counts on loosely-filtered reports. The filter mirrors the feature view.
+    Regression for bigbio/qpx#342: the pg view cut groups on Global.PG.Q.Value,
+    so a pipeline's 5% precursor threshold dropped groups that the feature view
+    kept. A group with confident precursors is kept with its PG q-value.
     """
     base = {
         "Run": "run_A",
@@ -663,7 +695,7 @@ def test_diann_pg_qvalue_filter_excludes_subthreshold_groups(tmp_path):
             "Stripped.Sequence": "PEPTIDEK",
             "Precursor.Id": "PEPTIDEK2",
         },
-        # Sub-threshold group (Global.PG.Q.Value = 0.50 > 0.01): dropped
+        # Global.PG.Q.Value = 0.50 > 0.01, precursor Q.Value = 0.002: kept
         {
             **base,
             "Protein.Group": "P2",
@@ -679,18 +711,16 @@ def test_diann_pg_qvalue_filter_excludes_subthreshold_groups(tmp_path):
         {"Protein.Group": "P2", "Protein.Names": "N2", "Genes": "G2", "run_A": 800.0},
     ]
     out = _pg_rows_single_run(tmp_path, rows, matrix_rows=matrix, qvalue_threshold=0.01)
-    accessions = {tuple(row["pg_accessions"]) for row in out}
-    assert accessions == {("P1",)}, "sub-threshold protein group P2 must be filtered out"
+    global_qvalues = {tuple(row["pg_accessions"]): row["global_qvalue"] for row in out}
+    assert global_qvalues == {("P1",): pytest.approx(0.003), ("P2",): pytest.approx(0.50)}
 
 
-def test_diann_pg_qvalue_filter_skipped_without_qvalue_columns(tmp_path, caplog):
-    """No PG q-value column -> skip the filter with a warning, do not crash.
+def test_diann_pg_without_qvalue_columns(tmp_path):
+    """Reports without q-value columns convert unfiltered; a threshold needs Q.Value.
 
     Older DIA-NN reports may omit Global.PG.Q.Value / PG.Q.Value entirely
     (bigbio/qpx#241 guard).
     """
-    import logging
-
     rows = [
         {
             "Run": "run_A",
@@ -706,11 +736,11 @@ def test_diann_pg_qvalue_filter_skipped_without_qvalue_columns(tmp_path, caplog)
             "Precursor.Id": "PEPTIDEK2",
         }
     ]
-    with caplog.at_level(logging.WARNING):
-        out = _pg_rows_single_run(tmp_path, rows, qvalue_threshold=0.01)
-    assert len(out) == 1, "group must still be emitted when no PG q-value filter can be applied"
+    out = _pg_rows_single_run(tmp_path, rows, qvalue_threshold=None)
+    assert len(out) == 1
     assert out[0]["pg_qvalue"] is None
-    assert any("skipping PG-level q-value filter" in rec.message for rec in caplog.records)
+    with pytest.raises(ValueError, match=r"Q\.Value"):
+        _pg_rows_single_run(tmp_path, rows, qvalue_threshold=0.01)
 
 
 def _feature_rows_single_run(
@@ -731,7 +761,7 @@ def _feature_rows_single_run(
             output_path=str(output_path),
             qvalue_threshold=qvalue_threshold,
         )
-    return pq.read_table(output_path).to_pylist()
+    return read_view_table(output_path).to_pylist()
 
 
 def _two_precursor_report_rows() -> list[dict]:
@@ -828,6 +858,7 @@ def test_diann_feature_without_qvalue_converts_when_unfiltered(tmp_path):
     feature_rows = _feature_rows_single_run(tmp_path, rows)
 
     assert len(feature_rows) == 2
+    assert all(row["precursor_qvalue"] is None for row in feature_rows)
     assert all(all(score["score_name"] != "precursor_qvalue" for score in row["additional_scores"]) for row in feature_rows)
 
 
@@ -841,12 +872,11 @@ def test_diann_feature_threshold_requires_qvalue(tmp_path):
         _feature_rows_single_run(tmp_path, rows, qvalue_threshold=0.01)
 
 
-def test_diann_threshold_filters_each_view_at_its_own_level(tmp_path):
-    """A supplied threshold filters the feature view on precursor Q.Value and the
-    pg view on PG-level q-value (Global.PG.Q.Value / PG.Q.Value).
+def test_diann_threshold_filters_both_views_on_precursor_qvalue(tmp_path):
+    """A supplied threshold filters the feature and pg views on precursor Q.Value.
 
-    bigbio/qpx#241: when --qvalue-threshold IS given, each view filters at its
-    own level, dropping the sub-threshold precursor / protein group.
+    bigbio/qpx#241, #342: when --qvalue-threshold IS given, both views drop the
+    sub-threshold precursor, so its protein group has no pg row either.
     """
     rows = _two_precursor_report_rows()
     matrix = [
@@ -859,10 +889,10 @@ def test_diann_threshold_filters_each_view_at_its_own_level(tmp_path):
     feature_seqs = {row["sequence"] for row in feature_rows}
     assert feature_seqs == {"PEPTIDEK"}, "threshold must drop the high-Q.Value precursor from the feature view"
 
-    # PG view filters on PG-level q-value: the 0.50 group is dropped.
+    # PG view aggregates the same precursors: P2's only precursor is dropped.
     pg_rows = _pg_rows_single_run(tmp_path, rows, matrix_rows=matrix, qvalue_threshold=0.01)
     pg_accessions = {tuple(row["pg_accessions"]) for row in pg_rows}
-    assert pg_accessions == {("P1",)}, "threshold must drop the high-PG.Q.Value group from the pg view"
+    assert pg_accessions == {("P1",)}, "threshold must drop the group whose precursors are all above it"
 
 
 def test_diann_pg_conflicting_quantities_are_deterministic(tmp_path):
@@ -957,6 +987,104 @@ def test_diann_feature_observed_mz_is_null_without_mz_source(tmp_path):
     assert rows[0]["observed_mz"] is None, "absent observed_mz must be NULL, not a 0.0 sentinel"
 
 
+def test_diann_feature_ion_mobility_is_null_without_ion_mobility_data(tmp_path):
+    """DIA-NN reports IM, Predicted.IM and Predicted.iIM as 0 for data acquired without IMS.
+
+    DIA-NN 1.8 also writes iIM = 0: all 195,691 PXD036609 features had
+    ion_mobility 0.0 and the three cv values '0'. DIA-NN 2.x keeps a library iIM
+    (0.75 to 1.38 on every row of the plexDIA MSV000093870). A 1/K0 or drift time
+    is never 0: each zero is null or left out, while a library iIM and a measured
+    ion mobility are kept.
+    """
+    zero_im_columns = ("IM", "IM.Start", "IM.Stop", "Predicted.IM", "Predicted.iIM")
+    diann_18, measured = _two_precursor_report_rows()
+    diann_2x = {**measured, "Modified.Sequence": "PEPTIDEA", "Stripped.Sequence": "PEPTIDEA", "Precursor.Id": "PEPTIDEA2"}
+    diann_18.update(dict.fromkeys(zero_im_columns, 0.0), iIM=0.0)
+    diann_2x.update(dict.fromkeys(zero_im_columns, 0.0), iIM=1.05)
+    measured.update({"IM": 0.95, "IM.Start": 0.93, "IM.Stop": 0.97, "iIM": 0.9, "Predicted.IM": 0.96, "Predicted.iIM": 0.91})
+
+    rows = {row["sequence"]: row for row in _feature_rows_single_run(tmp_path, [diann_18, measured, diann_2x])}
+
+    def ion_mobility(row):
+        cv = {entry["cv_name"]: entry["cv_value"] for entry in row["cv_params"] or []}
+        fields = tuple(row[field] for field in ("ion_mobility", "ion_mobility_start", "ion_mobility_stop"))
+        return fields, {name: cv.get(name) for name in ("iim", "predicted_im", "predicted_iim")}
+
+    assert ion_mobility(rows["PEPTIDEK"]) == ((None, None, None), {"iim": None, "predicted_im": None, "predicted_iim": None})
+    assert ion_mobility(rows["PEPTIDEA"]) == ((None, None, None), {"iim": "1.05", "predicted_im": None, "predicted_iim": None})
+    fields, cv = ion_mobility(rows["PEPTIDER"])
+    assert fields == pytest.approx((0.95, 0.93, 0.97))
+    assert cv == {"iim": "0.9", "predicted_im": "0.96", "predicted_iim": "0.91"}
+
+
+def test_diann_irt_is_only_the_irt_column(tmp_path):
+    """iRT fills feature.irt and is not repeated in cv_params (#377)."""
+    rows = _two_precursor_report_rows()
+    rows[0].update({"iRT": 41.25, "Predicted.iRT": 40.5})
+
+    features = {row["sequence"]: row for row in _feature_rows_single_run(tmp_path, rows)}
+
+    assert features["PEPTIDEK"]["irt"] == pytest.approx(41.25)
+    assert {entry["cv_name"] for entry in features["PEPTIDEK"]["cv_params"]} == {"proteotypic", "predicted_irt"}
+    assert features["PEPTIDER"]["irt"] is None
+
+
+def test_diann_library_decoys_drop_the_caret_and_keep_distinct_ids(tmp_path):
+    """DIA-NN 2.x writes a library decoy with ^ and the decoy sequence generated from its parent.
+
+    Two PXD019777 reports with --report-decoys held 119 and 362 (sequence, charge, run) keys
+    shared by a library decoy and a target or a generated decoy; the first four rows below
+    come from them. A BXD mouse report had a generated decoy with a target's sequence, the
+    decoy of one tubulin isoform being another's peptide (third row). The ^ is not a residue,
+    and is_decoy with is_library_decoy keeps the feature ids apart.
+    """
+    shared = {"Run": "run_A", "Precursor.Charge": 2, "Genes": "G1", "Q.Value": 0.001, "Precursor.Quantity": 100.0}
+
+    def row(modified, protein, decoy, lib_index):
+        stripped = re.sub(r"\(.*?\)|\^", "", modified)
+        return {
+            **shared,
+            "Protein.Group": protein,
+            "Modified.Sequence": modified,
+            "Stripped.Sequence": stripped,
+            "Precursor.Id": f"{modified}2",
+            "Decoy": decoy,
+            "Precursor.Lib.Index": lib_index,
+        }
+
+    report = [
+        row("AILMDLEPGTMDSVR", "P29514", 0, 3630),
+        row("^AILMDLEPGTMDSVR", "P29513", 1, 87366),
+        row("AILMDLEPGTMDSVR", "P29513", 1, 2830),
+        row("AHGFVDALER", "Q96I24", 1, 1956),
+        row("^AHGFVDALER", "Q96I24", 1, 88890),
+        row("^(UniMod:1)MEPSM(UniMod:35)K", "P1", 1, 87214),
+    ]
+    features = _feature_rows_single_run(tmp_path, report)
+
+    assert len({feature["feature_id"] for feature in features}) == len(report)
+    by_key = {(f["peptidoform"], f["is_decoy"], f["is_library_decoy"]): f for f in features}
+    assert set(by_key) == {
+        ("AILMDLEPGTMDSVR", False, False),
+        ("AILMDLEPGTMDSVR", True, True),
+        ("AILMDLEPGTMDSVR", True, False),
+        ("AHGFVDALER", True, False),
+        ("AHGFVDALER", True, True),
+        ("[UNIMOD:1]-MEPSM[UNIMOD:35]K", True, True),
+    }
+    lib_index = {
+        key: {entry["cv_name"]: entry["cv_value"] for entry in feature["cv_params"]}["diann_precursor_lib_index"]
+        for key, feature in by_key.items()
+    }
+    assert lib_index[("AHGFVDALER", True, False)] == "1956"
+    assert lib_index[("AHGFVDALER", True, True)] == "88890"
+    modified = by_key[("[UNIMOD:1]-MEPSM[UNIMOD:35]K", True, True)]
+    sites = {
+        (mod["accession"], pos["position"], pos["amino_acid"]) for mod in modified["modifications"] for pos in mod["positions"]
+    }
+    assert ("UNIMOD:35", 5, "M") in sites
+
+
 def test_diann_feature_warns_on_runs_missing_ms_info(tmp_path, caplog):
     """A report Run without a matching *_ms_info.parquet must be warned about.
 
@@ -1025,16 +1153,14 @@ class TestDiaNNOntologyConversion:
 
     def test_ontology_file_exists_or_no_scores(self, converted_output):
         path = converted_output / "diann_test.ontology.parquet"
-        if not path.exists():
-            pytest.skip("ontology.parquet not written (no scores discovered)")
+        assert path.exists(), "ontology.parquet not written (no scores discovered)"
 
         table = pq.read_table(str(path))
         assert table.num_rows > 0, "ontology.parquet exists but is empty"
 
     def test_ontology_columns(self, converted_output):
         path = converted_output / "diann_test.ontology.parquet"
-        if not path.exists():
-            pytest.skip("ontology.parquet not written (no scores discovered)")
+        assert path.exists(), "ontology.parquet not written (no scores discovered)"
 
         table = pq.read_table(str(path))
         column_names = set(table.column_names)
@@ -1044,126 +1170,68 @@ class TestDiaNNOntologyConversion:
 
         entries = [row for row in table.to_pylist() if row["field_name"] == "precursor_qvalue" and row["view"] == "feature"]
         assert len(entries) == 1
-        assert entries[0]["ontology_name"] == "DIA-NN:Q.Value"
+        assert entries[0]["ontology_name"] == "precursor q-value"
         assert entries[0]["ontology_accession"] is None
         assert entries[0]["source_column_name"] == "Q.Value"
         assert entries[0]["source_tool"] == "DIA-NN"
+
+    def test_pg_qvalue_column_keeps_its_cv_term(self, converted_output):
+        """PG.Q.Value is only the pg_qvalue column, and its row still names the PSI-MS term (#377)."""
+        table = pq.read_table(str(converted_output / "diann_test.ontology.parquet"))
+        entries = [row for row in table.to_pylist() if (row["field_name"], row["view"]) == ("pg_qvalue", "pg")]
+        assert [(row["ontology_accession"], row["source_column_name"], row["source_tool"]) for row in entries] == [
+            ("MS:1002373", "PG.Q.Value", "DIA-NN")
+        ]
 
     def test_schema_validation(self, converted_output):
         from qpx.core.data import OntologySchema
 
         path = converted_output / "diann_test.ontology.parquet"
-        if not path.exists():
-            pytest.skip("ontology.parquet not written (no scores discovered)")
+        assert path.exists(), "ontology.parquet not written (no scores discovered)"
         table = pq.read_table(str(path))
         errors = OntologySchema.validate(table)
         assert not errors, f"Schema validation errors: {errors}"
 
 
 class TestDiannReportLoading:
-    """Adaptive TABLE-vs-VIEW report loading (bigbio/qpx#221 — @Shen-YuFei)."""
+    """Report loading and run batching (bigbio/qpx#221 — @Shen-YuFei)."""
 
     @staticmethod
-    def _adapter(conn):
+    def _features(report, output_path, caplog, **kwargs):
         import logging
 
-        from qpx.converters.diann.base_adapter import DiaNNBaseAdapter
+        from qpx.converters.diann.feature_adapter import DiannFeatureAdapter
 
-        class _A(DiaNNBaseAdapter):
-            def convert(self, *args, **kwargs):
-                pass
+        with caplog.at_level(logging.INFO), DiannFeatureAdapter() as adapter:
+            adapter.convert(diann_report=str(report), output_path=str(output_path), **kwargs)
+        return pq.read_table(output_path).sort_by("feature_id")
 
-        adapter = _A.__new__(_A)  # bypass BaseConverter.__init__; we only need _conn + logger
-        adapter._conn = conn
-        adapter.logger = logging.getLogger("test")
-        return adapter
-
-    @staticmethod
-    def _relation_type(conn):
-        return conn.execute("SELECT table_type FROM information_schema.tables WHERE table_name='report'").fetchone()[0]
-
-    def test_parse_duckdb_size(self):
-        from qpx.converters.diann.base_adapter import _parse_duckdb_size
-
-        assert _parse_duckdb_size("14.3 GiB") == int(14.3 * 1024**3)
-        assert _parse_duckdb_size("8192MB") == 8192 * 1000**2
-        assert _parse_duckdb_size("200 MiB") == 200 * 1024**2
-        assert _parse_duckdb_size("-1") is None
-        assert _parse_duckdb_size("garbage") is None
-
-    def test_should_materialize_decision(self, tmp_path, monkeypatch):
+    def test_text_report_is_read_through_a_temporary_parquet_copy(self, tmp_path, caplog):
+        """A gzipped report is parsed once into a Parquet copy in the temp directory, removed on close."""
         import gzip
-        import os
 
-        from qpx.core.engine import DuckDBEngine
+        from qpx.core.engine import duckdb_defaults
 
-        report = tmp_path / "r.tsv"
-        report.write_text("Run\tX\nr1\t1\n", encoding="utf-8")
-        compressed_report = tmp_path / "r.tsv.gz"
-        with gzip.open(compressed_report, "wt", encoding="utf-8") as handle:
-            handle.write("Run\tX\nr1\t1\n")
-        with DuckDBEngine() as engine:
-            adapter = self._adapter(engine.connection)
-            should_materialize = getattr(adapter, "_should_materialize_report")
+        report = tmp_path / "report.tsv.gz"
+        report.write_bytes(gzip.compress(_REPORT.read_bytes()))
+        spill = tmp_path / "spill"
+        with duckdb_defaults(temp_directory=spill):
+            from_gz = self._features(report, tmp_path / "gz.feature.parquet", caplog)
+        copies = [Path(record.args[0]) for record in caplog.records if record.msg == "DIA-NN report copied to %s"]
+        assert [copy.parent for copy in copies] == [spill]
+        assert not copies[0].exists()
+        assert from_gz.equals(self._features(_REPORT, tmp_path / "tsv.feature.parquet", caplog))
 
-            monkeypatch.setattr(adapter, "_duckdb_memory_limit_bytes", lambda: 8 * 1024**3)
-            assert should_materialize(str(report)) is True  # tiny file, big limit
-            assert should_materialize(str(compressed_report)) is False
-
-            monkeypatch.setattr(os.path, "getsize", lambda _p: 5 * 1024**3)  # 5 GB file
-            assert should_materialize(str(report)) is False  # over 0.5*limit -> VIEW
-
-            monkeypatch.setattr(adapter, "_duckdb_memory_limit_bytes", lambda: None)
-            assert should_materialize(str(report)) is False  # unknown limit, big file
-
-    def test_small_report_materializes_table(self, tmp_path):
-        from qpx.core.engine import DuckDBEngine
-
+    def test_runs_are_batched_by_report_rows(self, tmp_path, caplog):
+        rows = pd.read_csv(_REPORT, sep="\t")
         report = tmp_path / "report.tsv"
-        report.write_text("Run\tX\n" + "\n".join(f"r1\t{i}" for i in range(20)) + "\n", encoding="utf-8")
-        engine = DuckDBEngine()
-        self._adapter(engine._conn)._load_diann_report(str(report))
-        assert self._relation_type(engine._conn) == "BASE TABLE"
-
-    def test_falls_back_to_view_when_over_budget(self, tmp_path, monkeypatch):
-        from qpx.core.engine import DuckDBEngine
-
-        report = tmp_path / "report.tsv"
-        report.write_text("Run\tX\n" + "\n".join(f"r1\t{i}" for i in range(20)) + "\n", encoding="utf-8")
-        engine = DuckDBEngine()
-        adapter = self._adapter(engine._conn)
-        monkeypatch.setattr(adapter, "_should_materialize_report", lambda _p: False)
-        adapter._load_diann_report(str(report))
-        assert self._relation_type(engine._conn) == "VIEW"
-
-    def test_materialization_oom_falls_back_without_scanning_view(self, tmp_path, monkeypatch):
-        """OOM fallback creates a VIEW without immediately scanning it."""
-        import duckdb
-
-        from qpx.core.engine import DuckDBEngine
-
-        report = tmp_path / "report.tsv"
-        report.write_text("Run\tX\nr1\t1\n", encoding="utf-8")
-        with DuckDBEngine() as engine:
-            statements = []
-            real_execute = engine.connection.execute
-
-            def execute(statement, *args, **kwargs):
-                """Force materialization to fail while preserving other queries."""
-                statements.append(statement)
-                if statement.startswith("CREATE TABLE report"):
-                    raise duckdb.OutOfMemoryException("forced materialization failure")
-                return real_execute(statement, *args, **kwargs)
-
-            conn = Mock(wraps=engine.connection)
-            conn.execute.side_effect = execute
-            adapter = self._adapter(conn)
-            monkeypatch.setattr(adapter, "_should_materialize_report", lambda _p: True)
-
-            getattr(adapter, "_load_diann_report")(str(report))
-
-            assert self._relation_type(engine.connection) == "VIEW"
-            assert not any(statement.startswith("SELECT COUNT(*)") for statement in statements)
+        pd.concat([rows, rows.assign(Run=rows["Run"] + "_B")]).to_csv(report, sep="\t", index=False)
+        one_batch = self._features(report, tmp_path / "one.feature.parquet", caplog)
+        caplog.clear()
+        per_run = self._features(report, tmp_path / "runs.feature.parquet", caplog, batch_rows=len(rows))
+        batches = [record.getMessage() for record in caplog.records if record.getMessage().startswith("Processing runs")]
+        assert batches == ["Processing runs 1-1 of 2", "Processing runs 2-2 of 2"]
+        assert per_run.equals(one_batch)
 
 
 # ---------------------------------------------------------------------------
@@ -1287,6 +1355,7 @@ def test_feature_pg_softlink_empty_when_group_has_no_pg_row(tmp_path):
                 "Stripped.Sequence": "PEPTIDER",
                 "Modified.Sequence": "PEPTIDER",
                 "Precursor.Id": "PEPTIDER2",
+                "Q.Value": 0.5,
                 "Global.PG.Q.Value": 0.5,
             },
         ]
@@ -1299,7 +1368,7 @@ def test_feature_pg_softlink_empty_when_group_has_no_pg_row(tmp_path):
         ]
     ).to_csv(matrix_path, sep="\t", index=False)
 
-    # pg q-value filter drops P2 from the pg view; feature view keeps both.
+    # The pg view's q-value filter drops P2's precursor; the unfiltered feature view keeps both.
     with _convert_diann_feature_and_pg(tmp_path, report_path, matrix_path, pg_qvalue=0.01, feature_qvalue=None) as ds:
         feat, _pg, link = assert_softlink_valid(ds)
 
@@ -1392,6 +1461,135 @@ def test_diann_pg_quantification_method_names_the_maxlfq_fallback(tmp_path):
     assert out[0]["cv_params"] == [{"cv_name": "quantification_method", "cv_value": "PG.MaxLFQ"}]
 
 
+# ---------------------------------------------------------------------------
+# Zero sentinels: DIA-NN writes 0 for a quantity it did not compute
+# ---------------------------------------------------------------------------
+
+
+def _single_group_matrix(value: float) -> list[dict]:
+    return [{"Protein.Group": "P1", "Protein.Names": "N1", "Genes": "G1", "run_A": value}]
+
+
+@pytest.mark.parametrize(
+    ("maxlfq", "matrix_value"),
+    [(0.0, float("nan")), (-1.0, float("nan")), (float("nan"), float("nan")), (float("nan"), 0.0), (float("nan"), -5.0)],
+)
+def test_diann_pg_unquantified_group_keeps_its_label_with_null_intensity(tmp_path, maxlfq, matrix_value):
+    """QuantUMS (DIA-NN 2.x) writes PG.MaxLFQ = 0 for an identified group it did not quantify.
+
+    Without PG.Quantity in the report, the 0 became intensity 0.0 (3,285 of 19,468
+    PXD049692 pg rows), and a group without any quantity lost its label. DIA-NN
+    leaves the group's pg_matrix cell empty; pg.md keeps the identified group's
+    label with a null intensity.
+    """
+    row = _diann_row(**{"PG.MaxLFQ": maxlfq})
+    del row["PG.Quantity"]
+
+    out = _pg_rows_single_run(tmp_path, [row], matrix_rows=_single_group_matrix(matrix_value))
+
+    assert len(out) == 1
+    assert (out[0]["label"], out[0]["intensity"], out[0]["cv_params"]) == ("LFQ", None, None)
+    assert out[0]["additional_intensities"] is None
+
+
+def test_diann_pg_zero_maxlfq_is_left_out_of_additional_intensities(tmp_path):
+    out = _pg_rows_single_run(tmp_path, [_diann_row(**{"PG.MaxLFQ": 0.0})], matrix_rows=_single_group_matrix(float("nan")))
+
+    assert out[0]["intensity"] == 1000.0
+    assert out[0]["additional_intensities"] is None
+
+
+def test_diann_pg_zero_quantity_falls_back_to_maxlfq_like_a_missing_one(tmp_path):
+    out = _pg_rows_single_run(tmp_path, [_diann_row(**{"PG.Quantity": 0.0, "PG.MaxLFQ": 900.0})])
+
+    assert out[0]["intensity"] == 900.0
+    assert out[0]["cv_params"] == [{"cv_name": "quantification_method", "cv_value": "PG.MaxLFQ"}]
+
+
+@pytest.mark.parametrize(
+    ("h_quantities", "expected"),
+    [
+        ({"PG.Quantity": None, "PG.MaxLFQ": 0.0}, {"L": 900.0, "H": None}),
+        ({"PG.Quantity": float("nan"), "PG.MaxLFQ": float("nan")}, {"L": 1000.0, "H": None}),
+    ],
+)
+def test_plexdia_pg_unquantified_channel_keeps_its_label(tmp_path, h_quantities, expected):
+    """An identified channel without a quantity keeps its own row, label and null intensity.
+
+    With a 0 PG.MaxLFQ the channel was written with intensity 0.0; with no value
+    at all it had no row. Both are now a row with intensity = null (pg.md).
+    """
+    from qpx.converters.diann.pg_adapter import DiannPgAdapter
+
+    report_path, matrix_path, sdrf_path = _write_plexdia_inputs(tmp_path)
+    report = pd.read_csv(report_path, sep="\t")
+    for column, value in h_quantities.items():
+        if value is None:
+            report = report.drop(columns=column)
+        else:
+            report.loc[report["Channel"] == "H", column] = value
+    report.to_csv(report_path, sep="\t", index=False)
+    output_path = tmp_path / "plexdia.pg.parquet"
+    with DiannPgAdapter() as adapter:
+        adapter.convert(
+            diann_report=str(report_path),
+            pg_matrix_path=str(matrix_path),
+            output_path=str(output_path),
+            sdrf_path=str(sdrf_path),
+        )
+
+    rows = pq.read_table(output_path).to_pylist()
+    assert {row["label"]: row["intensity"] for row in rows} == expected
+
+
+@pytest.mark.parametrize("missing_quantity", [0.0, float("nan")])
+def test_diann_feature_zero_quantities_are_not_measured_zeros(tmp_path, missing_quantity):
+    """PXD036609 has 18 features with Precursor.Quantity = 0 and 20,450 with Ms1.Area = 0.
+
+    They were written as measured 0.0 values, and a NaN Precursor.Quantity as 0.0
+    too. The identified feature keeps its label with a null intensity, and a zero
+    additional intensity is left out.
+    """
+    quantified, unquantified = _two_precursor_report_rows()
+    quantified.update({"Precursor.Normalised": 110.0, "Ms1.Area": 0.0, "PG.MaxLFQ": 0.0})
+    unquantified.update({"Precursor.Quantity": missing_quantity, "Precursor.Normalised": 0.0, "Ms1.Area": 50.0})
+
+    rows = {row["sequence"]: row for row in _feature_rows_single_run(tmp_path, [quantified, unquantified])}
+
+    assert rows["PEPTIDEK"]["intensities"] == [{"label": "LFQ", "intensity": 100.0}]
+    assert rows["PEPTIDEK"]["additional_intensities"] == [
+        {"label": "LFQ", "intensities": [{"intensity_name": "normalize_intensity", "intensity_value": 110.0}]}
+    ]
+    assert rows["PEPTIDER"]["intensities"] == [{"label": "LFQ", "intensity": None}]
+    assert rows["PEPTIDER"]["additional_intensities"] == [
+        {
+            "label": "LFQ",
+            "intensities": [
+                {"intensity_name": "pg_maxlfq", "intensity_value": 900.0},
+                {"intensity_name": "ms1_area", "intensity_value": 50.0},
+            ],
+        }
+    ]
+
+
+@pytest.mark.parametrize(("zero_channels", "expected"), [(["H"], {"L": 100.0, "H": None}), (["L", "H"], {"L": None, "H": None})])
+def test_plexdia_feature_unquantified_channel_keeps_its_label(tmp_path, zero_channels, expected):
+    """MSV000093870 (plexDIA) reports Precursor.Quantity = 0 on 13.2 % of its channel rows."""
+    from qpx.converters.diann.feature_adapter import DiannFeatureAdapter
+
+    report_path, _, sdrf_path = _write_plexdia_inputs(tmp_path)
+    report = pd.read_csv(report_path, sep="\t")
+    report.loc[report["Channel"].isin(zero_channels), "Precursor.Quantity"] = 0.0
+    report.to_csv(report_path, sep="\t", index=False)
+    output_path = tmp_path / "plexdia.feature.parquet"
+    with DiannFeatureAdapter() as adapter:
+        adapter.convert(diann_report=str(report_path), output_path=str(output_path), sdrf_path=str(sdrf_path))
+
+    rows = pq.read_table(output_path).to_pylist()
+    assert len(rows) == 1
+    assert {entry["label"]: entry["intensity"] for entry in rows[0]["intensities"]} == expected
+
+
 def test_protein_properties_from_fasta_on_bare_diann_accessions(converted_output, tmp_path):
     """DIA-NN reports bare accessions (``P12345``) and no protein sequence at all.
 
@@ -1404,12 +1602,11 @@ def test_protein_properties_from_fasta_on_bare_diann_accessions(converted_output
     from qpx.cli.transform import transform
 
     feature = converted_output / "diann_test.feature.parquet"
-    if not (converted_output / "diann_test.pg.parquet").exists():
-        pytest.skip("pg.parquet was not produced")
+    assert (converted_output / "diann_test.pg.parquet").exists(), "pg.parquet was not produced"
     groups = (
         duckdb.connect()
         .execute(
-            "SELECT a, list(DISTINCT sequence) FROM (SELECT sequence, unnest(list_transform(pg_accessions, x -> x.accession)) a "
+            "SELECT a, list(DISTINCT sequence) FROM (SELECT sequence, unnest(list_transform(pg_accessions, lambda x: x.accession)) a "
             "FROM read_parquet($1) WHERE NOT is_decoy) GROUP BY a ORDER BY a",
             [str(feature)],
         )
@@ -1484,3 +1681,85 @@ def test_diann_convert_writes_the_mudata_view(tmp_path, mudata_flag, expect_h5mu
     assert result.exit_code == 0, result.output
     assert (out / "d.feature.parquet").is_file()
     assert (out / "d.h5mu").is_file() is expect_h5mu
+
+
+def test_ms_info_scans_accept_one_component_native_ids():
+    """tdf2mzml ``index=N`` IDs stay verbatim in MS-info tables and still give a scan number."""
+    from qpx.converters.diann.feature_adapter import _ms_info_scans
+
+    scans = _ms_info_scans(pd.Series(["7", "index=5", "controllerType=0 controllerNumber=1 scan=9", "frame=1 scan=2", None]))
+
+    assert scans.tolist()[:3] == [7, 5, 9]
+    assert scans.iloc[3:].isna().all()
+
+
+def test_nearest_ms2_picks_the_precursor_window_among_spectra_sharing_a_time():
+    """diaPASEF windows of one frame share a time; the window centre nearest the
+    precursor m/z identifies the spectrum, and a later time is not chosen."""
+    from qpx.converters.diann.feature_adapter import _nearest_ms2
+
+    right = pd.DataFrame(
+        {
+            "_ms_rt": [100.0, 100.0, 100.0, 100.1],
+            "_matched_scan": [1.0, 2.0, 3.0, 4.0],
+            "_matched_mz": [412.5, 437.5, 462.5, 437.5],
+        }
+    )
+    left = pd.DataFrame({"_merge_row": [0, 1, 2], "rt": [100.0, 100.0, 100.02], "precursor_mz": [440.1, 410.0, None]})
+
+    nearest = _nearest_ms2(left, right).set_index("_merge_row")["_matched_scan"]
+
+    assert nearest.to_dict() == {0: 2.0, 1: 1.0, 2: 1.0}
+
+
+@pytest.mark.parametrize("scan_column", ["MS2.Scan", "Ms2.Scan"])
+@pytest.mark.parametrize("with_ms_info", [False, True])
+def test_diann_ms2_scan_position_becomes_a_scan_only_through_ms_info(tmp_path, with_ms_info, scan_column):
+    """DIA-NN 1.8 MS2.Scan and 2.x Ms2.Scan count the run's MS2 spectra from 0. Without MS info it
+    names no native scan, so feature.scan stays empty; with it, the position selects
+    the scan. The MS-info precursor m/z is a DIA window centre and never fills
+    observed_mz."""
+    from qpx.converters.diann.feature_adapter import DiannFeatureAdapter
+
+    report_path = tmp_path / "report.tsv"
+    pd.DataFrame(
+        [
+            {
+                "Run": "run_A",
+                "Protein.Group": "P1",
+                "Genes": "G1",
+                "Modified.Sequence": "PEPTIDEK",
+                "Stripped.Sequence": "PEPTIDEK",
+                "Precursor.Charge": 2,
+                "Q.Value": 0.002,
+                "Precursor.Quantity": 100.0,
+                "RT": 10.0,
+                scan_column: 2,
+            }
+        ]
+    ).to_csv(report_path, sep="\t", index=False)
+    ms_info = tmp_path / "ms_info"
+    ms_info.mkdir()
+    # Native scan 2 would read as "MS2.Scan is a scan number"; the RT alone points at scan 3.
+    pd.DataFrame(
+        {
+            "scan": ["1", "2", "3", "4"],
+            "ms_level": [1, 2, 2, 2],
+            "rt": [599.0, 599.5, 600.0, 600.5],
+            "precursor_mz": [None, 412.5, 437.5, 462.5],
+        }
+    ).to_parquet(ms_info / "run_A_ms_info.parquet", index=False)
+
+    output_path = tmp_path / "report.feature.parquet"
+    with DiannFeatureAdapter() as adapter:
+        adapter.convert(
+            diann_report=str(report_path),
+            output_path=str(output_path),
+            mzml_info_folder=str(ms_info) if with_ms_info else None,
+            qvalue_threshold=0.01,
+        )
+
+    row = pq.read_table(output_path).to_pylist()[0]
+    assert row["scan"] == ([4] if with_ms_info else [])
+    assert row["observed_mz"] is None
+    assert row["mass_error_ppm"] is None

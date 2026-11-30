@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 from pathlib import Path
@@ -15,18 +14,13 @@ from qpx.converters.quantms_msstats.feature_adapter import (
 )
 from qpx.converters.sdrf import SdrfConverter
 from qpx.core.constants import FEATURE, ONTOLOGY, RUN, SAMPLE
+from qpx.core.files import sha256_file
 from qpx.core.scores import field_ontology_entries
 
 logger = logging.getLogger(__name__)
 
-
-def _sha256(path: str | Path) -> str:
-    """Return the SHA-256 digest of one input file."""
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+# Feature records the writer buffers per write; each write is split into row groups of the writer's size.
+_BATCH_SIZE = 500_000
 
 
 class QuantmsMsstatsConverter(BaseOrchestrator):
@@ -34,13 +28,11 @@ class QuantmsMsstatsConverter(BaseOrchestrator):
 
     def __init__(
         self,
-        max_memory: str = "16GB",
-        max_cpus: int = 4,
-        compression: str = "zstd",
+        max_memory: str | None = None,
+        max_cpus: int | None = None,
     ):
         self._max_memory = max_memory
         self._max_cpus = max_cpus
-        self._compression = compression
 
     def convert(
         self,
@@ -49,7 +41,6 @@ class QuantmsMsstatsConverter(BaseOrchestrator):
         output_folder: str | Path,
         output_prefix: str | None = None,
         project_accession: str | None = None,
-        batch_size: int = 50_000,
     ) -> str:
         """Run Feature, SDRF, and metadata conversion."""
         msstats_file = Path(msstats_file)
@@ -61,23 +52,11 @@ class QuantmsMsstatsConverter(BaseOrchestrator):
             prefix = "quantms_msstats"
 
         feature_path = output_folder / f"{prefix}.feature.parquet"
-        with QuantmsMsstatsFeatureAdapter(
-            duckdb_memory=self._max_memory,
-            duckdb_threads=self._max_cpus,
-            compression=self._compression,
-        ) as adapter:
-            adapter.convert(
-                msstats_path=str(msstats_file),
-                sdrf_path=str(sdrf_file),
-                output_path=str(feature_path),
-                chunksize=batch_size,
-            )
-            resolved = adapter.get_resolved_columns()
+        resolved = self._write_features(msstats_file, sdrf_file, feature_path)
 
         with SdrfConverter(
             duckdb_memory=self._max_memory,
             duckdb_threads=self._max_cpus,
-            compression=self._compression,
         ) as sdrf_converter:
             sdrf_converter.convert(
                 sdrf_path=str(sdrf_file),
@@ -105,6 +84,20 @@ class QuantmsMsstatsConverter(BaseOrchestrator):
             provenance_records=provenance_records,
         )
         return prefix
+
+    def _write_features(self, msstats_file: Path, sdrf_file: Path, feature_path: Path) -> dict[str, str]:
+        """Write feature batches and return the resolved source columns."""
+        with QuantmsMsstatsFeatureAdapter(
+            duckdb_memory=self._max_memory,
+            duckdb_threads=self._max_cpus,
+        ) as adapter:
+            adapter.convert(
+                msstats_path=str(msstats_file),
+                sdrf_path=str(sdrf_file),
+                output_path=str(feature_path),
+                chunksize=_BATCH_SIZE,
+            )
+            return adapter.get_resolved_columns()
 
     @staticmethod
     def provenance_records(
@@ -145,9 +138,9 @@ class QuantmsMsstatsConverter(BaseOrchestrator):
                 "tool_uri": "https://github.com/bigbio/qpx",
                 "parameters": [
                     {"key": "msstats_file", "value": msstats_file.name},
-                    {"key": "msstats_sha256", "value": _sha256(msstats_file)},
+                    {"key": "msstats_sha256", "value": sha256_file(msstats_file)},
                     {"key": "sdrf_file", "value": sdrf_file.name},
-                    {"key": "sdrf_sha256", "value": _sha256(sdrf_file)},
+                    {"key": "sdrf_sha256", "value": sha256_file(sdrf_file)},
                 ],
                 "config": config,
                 "output_views": output_views,

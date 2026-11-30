@@ -116,10 +116,12 @@ nav:
       - Community: community.md
   - Specification:
       - Overview: spec/index.md
+      - Scope: spec/scope.md
       - Data Model: spec/data-model.md
       - Common Concepts:
           - Peptidoform: spec/peptidoform.md
           - Modifications: spec/modifications.md
+          - Sequence Edits: spec/sequence-edits.md
           - Intensities: spec/intensities.md
           - Scores & CV Terms: spec/scores.md
           - Scan Numbers: spec/scan.md
@@ -128,7 +130,13 @@ nav:
           - Feature: spec/feature.md
           - Protein Group: spec/pg.md
           - Mass Spectra: spec/mz.md
+          - Extracted-Ion Chromatograms: spec/xic.md
           - Peptide-Protein Map: spec/pepmap.md
+          - Modification Sites: spec/site.md
+          - Proteoforms: spec/proteoform.md
+          - Crosslinks (proposed): spec/crosslink.md
+          - Proteins: spec/protein.md
+          - Fragments: spec/fragment.md
           - API Views: spec/views.md
       - Expression Views:
           - AnnData Concepts: spec/anndata.md
@@ -140,10 +148,13 @@ nav:
           - Run: spec/run.md
           - Provenance: spec/provenance.md
           - SDRF Mapping: spec/sdrf-mapping.md
+          - Extensions: spec/extensions.md
       - Technical:
           - Serialization & Parquet: spec/serialization.md
           - File Naming: spec/file-naming.md
+          - Row Identity: spec/identity.md
           - Versioning: spec/versioning.md
+          - Producer Guide: spec/producer-guide.md
           - Tool Mappings: spec/tool-mappings.md
           - Schemas: spec/schemas.md
           - Ontology Mapping: spec/ontology.md

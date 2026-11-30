@@ -1,5 +1,10 @@
 """CLI command tests — convert, transform, query, info, validate, ontology."""
 
+import json
+import re
+
+import pandas as pd
+import pytest
 from click.testing import CliRunner
 
 from qpx.cli.main import qpx_main
@@ -60,11 +65,6 @@ class TestMzIdentMLConvertCLI:
         runner = CliRunner()
         result = runner.invoke(qpx_main, ["convert", "mzidentml", "--help"])
         _assert_help(result, "--mgf-path", "--include-spectra", "--project-accession")
-
-    def test_mzidentml_help_shows_enrich_pride(self):
-        runner = CliRunner()
-        result = runner.invoke(qpx_main, ["convert", "mzidentml", "--help"])
-        _assert_help(result, "--enrich-pride")
 
 
 class TestSdrfConvertCLI:
@@ -159,14 +159,14 @@ class TestTransformQuantifyCLI:
     def test_quantify_help_shows_ibaq_options(self):
         runner = CliRunner()
         result = runner.invoke(qpx_main, ["transform", "quantify", "--help"])
-        _assert_help(result, "--organism", "--ploidy", "--min-aa", "--sdrf")
+        _assert_help(result, "--organism", "--ploidy", "--min-aa", "--sdrf-file")
 
     def test_ibaq_validation_does_not_require_directlfq_helper(self, monkeypatch, tmp_path):
         """iBAQ availability must not depend on a DirectLFQ-only helper."""
         import sys
         from types import ModuleType
 
-        from qpx.cli.transform import _validate_quantify_inputs
+        from qpx.cli.transform.quantify import _validate_quantify_inputs
 
         mokume = ModuleType("mokume")
         mokume.__path__ = []
@@ -180,7 +180,7 @@ class TestTransformQuantifyCLI:
         """SDRF run/channel pairs restore biological samples and conditions."""
         import pandas as pd
 
-        from qpx.cli.transform import _qpx_feature_to_peptide_df
+        from qpx.cli.transform.quantify import _qpx_feature_to_peptide_df
 
         feature_path = tmp_path / "feature.parquet"
         pd.DataFrame(
@@ -221,7 +221,7 @@ class TestTransformQuantifyCLI:
         """Standalone Feature input supplies an explicit missing condition."""
         import pandas as pd
 
-        from qpx.cli.transform import _qpx_feature_to_peptide_df
+        from qpx.cli.transform.quantify import _qpx_feature_to_peptide_df
 
         feature_path = tmp_path / "feature.parquet"
         pd.DataFrame(
@@ -238,12 +238,45 @@ class TestTransformQuantifyCLI:
         if result.loc[0, "Condition"] != "not available":
             raise AssertionError("Missing SDRF condition was not marked unavailable")
 
+    def test_quantify_flattens_quantified_target_entries(self, tmp_path):
+        """Every positive target intensity becomes one row keyed by run and label."""
+        import pandas as pd
+
+        from qpx.cli.transform.quantify import _qpx_feature_to_peptide_df
+
+        feature_path = tmp_path / "feature.parquet"
+        pd.DataFrame(
+            {
+                "sequence": ["AAK", "CCK", "DDK", "EEK", "FFK"],
+                "anchor_protein": ["P1", "P2", "P3", "P4", None],
+                "run_file_name": ["run1", "run2", "run1", "run2", "run1"],
+                "is_decoy": [False, False, True, False, False],
+                "intensities": [
+                    [{"label": "TMT126", "intensity": 10.0}, {"label": "TMT127N", "intensity": 0.0}],
+                    [{"label": "TMT127N", "intensity": None}, {"label": "TMT126", "intensity": 5.0}],
+                    [{"label": "TMT126", "intensity": 7.0}],
+                    [],
+                    [{"label": "TMT126", "intensity": 3.0}],
+                ],
+            }
+        ).to_parquet(feature_path, index=False)
+
+        result = _qpx_feature_to_peptide_df(feature_path)
+
+        observed = result[["ProteinName", "NormIntensity", "SampleID"]].to_dict("records")
+        expected = [
+            {"ProteinName": "P1", "NormIntensity": 10.0, "SampleID": "run1::TMT126"},
+            {"ProteinName": "P2", "NormIntensity": 5.0, "SampleID": "run2::TMT126"},
+        ]
+        if observed != expected:
+            raise AssertionError(f"Unexpected flattened rows: {observed!r}")
+
 
 class TestTransformNormalizeAccessionsCLI:
     def test_normalize_accessions_help_renders(self):
         runner = CliRunner()
         result = runner.invoke(qpx_main, ["transform", "normalize-accessions", "--help"])
-        _assert_help(result, "--dataset", "--direction", "--fasta")
+        _assert_help(result, "--dataset", "--in-place", "--output-folder")
 
     def test_normalize_accessions_discovers_openms_prefix(self, tmp_path, monkeypatch):
         (tmp_path / "openms.feature.parquet").touch()
@@ -252,7 +285,7 @@ class TestTransformNormalizeAccessionsCLI:
 
         def fake_normalize(**kwargs):
             normalized.append(kwargs["parquet_path"].name)
-            return {"rows": 1, "accessions_changed": 0}
+            return {"rows": 1, "accessions_changed": 0, "distinct_changed": 0}
 
         monkeypatch.setattr("qpx.transforms.accession_normalizer.normalize_parquet", fake_normalize)
 
@@ -265,12 +298,63 @@ class TestTransformNormalizeAccessionsCLI:
         assert result.exit_code == 0, result.output
         assert normalized == ["openms.feature.parquet", "openms.pg.parquet"]
 
+    @pytest.mark.parametrize("in_place", [False, True])
+    def test_normalize_accessions_preserves_site_proteoform_pg_links(self, tmp_path, in_place):
+        """Normalize linked site/proteoform accessions without changing ids or other fields."""
+        import pyarrow.parquet as pq
+
+        from qpx.dataset import Dataset
+        from qpx.writers import FeatureWriter, PgWriter, ProteoformWriter, SiteWriter
+        from tests.conftest import make_feature_record, make_pg_record
+        from tests.unit.test_site_proteoform import make_proteoform_record, make_site_record
+
+        source = tmp_path / "input"
+        source.mkdir()
+        family, protein, accession = "sp|P04637|P53_HUMAN", "sp|P04637-2|P53_HUMAN", "sp|P04637-3|P53_HUMAN"
+        with PgWriter(source / "exp.pg.parquet") as writer:
+            writer.write_batch([make_pg_record(anchor_protein=family, pg_accessions=[family, protein], intensities=[])])
+        pg_id = pq.read_table(source / "exp.pg.parquet").column("pg_id")[0].as_py()
+        feature = make_feature_record(anchor_protein=family)
+        feature["pg_accessions"] = [{"accession": a, "start": None, "end": None} for a in (family, protein)]
+        feature["pg_ids"] = [pg_id]
+        records = {
+            "feature": (FeatureWriter, feature),
+            "site": (SiteWriter, make_site_record(protein_accession=protein, family=family, pg_id=pg_id)),
+            "proteoform": (
+                ProteoformWriter,
+                make_proteoform_record(family=family, accession=accession, kind="isoform", pg_id=pg_id),
+            ),
+        }
+        for view, (writer_class, record) in records.items():
+            with writer_class(source / f"exp.{view}.parquet") as writer:
+                writer.write_batch([record])
+        before = {view: pq.read_table(source / f"exp.{view}.parquet") for view in ("site", "proteoform")}
+        with Dataset(source) as dataset:
+            assert all(result.is_valid for result in dataset.validate(strict=True).values())
+        output = source if in_place else tmp_path / "output"
+        destination = ["--in-place"] if in_place else ["--output-folder", str(output)]
+        result = CliRunner().invoke(qpx_main, ["transform", "normalize-accessions", "--dataset", str(source), *destination])
+        assert result.exit_code == 0, result.output
+        with Dataset(output) as dataset:
+            validation = dataset.validate(strict=True)
+            assert all(result.is_valid for result in validation.values()), validation
+        expected = {
+            "site": {"protein_accession": "P04637-2", "family": "P04637"},
+            "proteoform": {"family": "P04637", "accession": "P04637-3"},
+        }
+        for view, columns in expected.items():
+            table = pq.read_table(output / f"exp.{view}.parquet")
+            for name, value in columns.items():
+                assert table.column(name).to_pylist() == [value]
+            assert table.drop(list(columns)).equals(before[view].drop(list(columns)))
+            assert f"exp.{view}.parquet: 1 rows, 1 accessions normalized" in result.output
+
 
 class TestTransformUpdateMetadataCLI:
     def test_update_metadata_help_renders(self):
         runner = CliRunner()
         result = runner.invoke(qpx_main, ["transform", "update-metadata", "--help"])
-        _assert_help(result, "--dataset", "--sdrf", "--old-sdrf", "--force")
+        _assert_help(result, "--dataset", "--sdrf-file", "--old-sdrf-file", "--force")
 
 
 # ---------------------------------------------------------------------------
@@ -282,14 +366,14 @@ class TestQuerySqlCLI:
     def test_sql_help_renders(self):
         runner = CliRunner()
         result = runner.invoke(qpx_main, ["query", "sql", "--help"])
-        _assert_help(result, "--dataset-path", "--sql")
+        _assert_help(result, "--dataset", "--sql")
 
 
 class TestQueryFilterCLI:
     def test_filter_help_renders(self):
         runner = CliRunner()
         result = runner.invoke(qpx_main, ["query", "filter", "--help"])
-        _assert_help(result, "--dataset-path", "--structure", "--condition")
+        _assert_help(result, "--dataset", "--view", "--condition")
 
     def test_filter_reads_dataset_metadata(self, dataset_dir):
         """The canonical dataset name resolves to the dataset_meta accessor."""
@@ -299,9 +383,9 @@ class TestQueryFilterCLI:
             [
                 "query",
                 "filter",
-                "--dataset-path",
+                "--dataset",
                 str(dataset_dir),
-                "--structure",
+                "--view",
                 "dataset",
                 "--condition",
                 "project_accession IS NOT NULL",
@@ -318,7 +402,7 @@ class TestQueryHeadCLI:
     def test_head_help_renders(self):
         runner = CliRunner()
         result = runner.invoke(qpx_main, ["query", "head", "--help"])
-        _assert_help(result, "--dataset-path", "--structure")
+        _assert_help(result, "--dataset", "--view")
 
     def test_head_reads_dataset_metadata(self, dataset_dir):
         """Query head accepts the canonical dataset structure name."""
@@ -328,9 +412,9 @@ class TestQueryHeadCLI:
             [
                 "query",
                 "head",
-                "--dataset-path",
+                "--dataset",
                 str(dataset_dir),
-                "--structure",
+                "--view",
                 "dataset",
                 "--output-format",
                 "csv",
@@ -350,12 +434,26 @@ class TestInfoCLI:
     def test_info_help_renders(self):
         runner = CliRunner()
         result = runner.invoke(qpx_main, ["info", "--help"])
-        _assert_help(result, "--dataset-path")
+        _assert_help(result, "--dataset")
+
+    def test_info_counts_every_shard(self, tmp_path):
+        """A view split over several files reports the rows of all of them."""
+        from qpx.writers.psm import PsmWriter
+        from tests.conftest import make_psm_record
+
+        for shard, scan in (("a", 1001), ("b", 1002)):
+            with PsmWriter(tmp_path / f"{shard}.psm.parquet") as writer:
+                writer.write_batch([make_psm_record(scan=[scan])])
+
+        result = CliRunner().invoke(qpx_main, ["info", "--dataset", str(tmp_path)])
+
+        assert result.exit_code == 0, result.output
+        assert re.search(r"^\s*psm\s+2\s", result.output, re.MULTILINE), result.output
 
     def test_info_schema_help_renders(self):
         runner = CliRunner()
         result = runner.invoke(qpx_main, ["info", "schema", "--help"])
-        _assert_help(result, "--dataset-path")
+        _assert_help(result, "--dataset")
 
     def test_info_metadata_help_renders(self):
         runner = CliRunner()
@@ -372,7 +470,33 @@ class TestValidateCLI:
     def test_validate_help_renders(self):
         runner = CliRunner()
         result = runner.invoke(qpx_main, ["validate", "--help"])
-        _assert_help(result, "--dataset-path", "--file", "--structure")
+        _assert_help(result, "--dataset", "--file", "--view", "--semantic")
+
+    def test_validate_semantic_fails_a_wrong_calculated_mz(self, tmp_path):
+        """--semantic checks calculated_mz against the peptidoform; the default run does not."""
+        from qpx.writers import FeatureWriter
+        from tests.conftest import make_feature_record
+
+        path = tmp_path / "a.feature.parquet"
+        with FeatureWriter(path) as w:
+            w.write_batch([make_feature_record(calculated_mz=500.0, observed_mz=500.0)])
+        runner = CliRunner()
+        assert runner.invoke(qpx_main, ["validate", "--file", str(path)]).exit_code == 0
+        result = runner.invoke(qpx_main, ["validate", "--file", str(path), "--semantic"])
+        assert result.exit_code == 1
+        assert "calculated_mz" in result.output
+
+    def test_validate_reports_an_unreadable_file(self, tmp_path):
+        """A pre-1.1 pg file is reported as invalid, without a traceback."""
+        from tests.unit.test_version import _write_old_pg_file
+
+        path = tmp_path / "old.pg.parquet"
+        _write_old_pg_file(path)
+        result = CliRunner().invoke(qpx_main, ["validate", "--file", str(path)])
+        assert result.exit_code == 1
+        assert isinstance(result.exception, SystemExit)
+        assert "pg: INVALID" in result.output
+        assert "could not be read" in result.output
 
 
 # ---------------------------------------------------------------------------
@@ -401,6 +525,12 @@ class TestOntologyCLI:
         result = runner.invoke(qpx_main, ["ontology", "build", "--help"])
         _assert_help(result, "--source", "--all-sources")
 
+    def test_ontology_build_asks_for_its_sources(self):
+        """Rebuilding every packaged ontology has to be asked for by name."""
+        result = CliRunner().invoke(qpx_main, ["ontology", "build"])
+        assert result.exit_code == 2
+        assert "Provide --source <name> or --all-sources." in result.output
+
 
 class TestStructureChoicesMatchTheRegistry:
     """CLI structure choices must be derived, not hand-maintained.
@@ -422,6 +552,12 @@ class TestStructureChoicesMatchTheRegistry:
 
         assert set(_VALID_STRUCTURES) == set(Dataset._STRUCTURE_REGISTRY)
 
+    def test_info_schema_offers_every_registered_structure(self):
+        from qpx.cli.info import _VALID_STRUCTURES
+        from qpx.dataset import Dataset
+
+        assert set(_VALID_STRUCTURES) == set(Dataset._STRUCTURE_REGISTRY)
+
     def test_pepmap_is_accepted(self):
         """The structure that exposed the drift."""
         from qpx.cli.query import _VALID_STRUCTURES as query_structures
@@ -429,3 +565,79 @@ class TestStructureChoicesMatchTheRegistry:
 
         assert "pepmap" in validate_structures
         assert "pepmap" in query_structures
+
+
+def test_query_json_writes_ids_as_decimal_strings():
+    """A JavaScript number rounds a 64-bit id, so JSON carries it as a string."""
+    from qpx.cli.query import _json_records
+
+    frame = pd.DataFrame(
+        {
+            "feature_id": pd.array([9007199254740993, None], dtype="Int64"),
+            "psm_ids": pd.Series([[9007199254740995], pd.NA], dtype=object),
+            "charge": [2, 3],
+        }
+    )
+    records = json.loads(_json_records(frame))
+    assert records[0] == {"feature_id": "9007199254740993", "psm_ids": ["9007199254740995"], "charge": 2}
+    assert records[1]["feature_id"] is None
+    assert records[1]["psm_ids"] is None
+
+
+def _commands(group, path=()):
+    for name in group.list_commands(None):
+        command = group.get_command(None, name)
+        if hasattr(command, "list_commands"):
+            yield from _commands(command, (*path, name))
+        else:
+            yield " ".join((*path, name)), command
+
+
+@pytest.mark.parametrize("name, command", list(_commands(qpx_main)), ids=lambda value: value if isinstance(value, str) else "")
+def test_help_keeps_each_example_on_its_own_line(name, command):
+    """Click rewraps a help paragraph unless it starts with the \\b control character."""
+    runner_result = CliRunner().invoke(qpx_main, [*name.split(), "--help"])
+    description = runner_result.output.split("Options:")[0]
+    assert "\\b" not in description
+    assert not re.search(r"\\ +--", description)
+
+
+class TestRenamedOptions:
+    """Old spellings of renamed options still parse until the next release, with a warning."""
+
+    @staticmethod
+    def _commands(command):
+        yield command
+        for sub in getattr(command, "commands", {}).values():
+            yield from TestRenamedOptions._commands(sub)
+
+    def test_every_old_spelling_names_an_option_of_its_command(self):
+        renamed = [
+            (command, old, new)
+            for command in self._commands(qpx_main)
+            for old, new in getattr(command, "renamed", {}).items()
+            if new is not None
+        ]
+        assert renamed
+        for command, old, new in renamed:
+            names = {name for param in command.params for name in param.opts}
+            assert new in names and old not in names, (command.name, old, new)
+
+    def test_old_spellings_become_the_new_options(self):
+        from qpx.cli.renamed import DATASET_PATH, _new_spellings
+
+        renamed = {**DATASET_PATH, "--structures": "--view", "--compression": None}
+        args = ["--structures", "psm, pg", "--dataset-path=d", "--compression", "zstd", "-n", "1", "--", "--structures"]
+        assert _new_spellings(args, renamed) == ["--view", "psm", "--view", "pg", "--dataset=d", "-n", "1", "--", "--structures"]
+
+    def test_an_old_spelling_runs_the_command_with_a_warning(self):
+        old = CliRunner().invoke(qpx_main, ["info", "schema", "--canonical", "--structure", "psm"])
+        new = CliRunner().invoke(qpx_main, ["info", "schema", "--canonical", "--view", "psm"])
+        assert old.exit_code == new.exit_code == 0, old.output
+        assert old.stdout == new.stdout
+        assert "WARNING: --structure is deprecated and will be removed in the next release; use --view" in old.stderr
+
+    def test_convert_ignores_the_removed_compression(self):
+        result = CliRunner().invoke(qpx_main, ["convert", "sdrf", "--compression", "zstd", "--help"])
+        _assert_help(result, "--sdrf-file")
+        assert "WARNING: --compression is deprecated and ignored" in result.stderr

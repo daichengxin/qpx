@@ -19,12 +19,14 @@ from qpx.converters.base import resolve_columns
 from qpx.converters.mappings import get_field_mappings
 from qpx.converters.spectronaut.base_adapter import SpectronautBaseAdapter
 from qpx.converters.utils import safe_float
+from qpx.core.constants import PG
 from qpx.core.sql import sql_build, validate_identifier
 from qpx.writers.pg import PgWriter
 
 logger = logging.getLogger(__name__)
 
 _EXT_RE = re.compile(r"\.(mzML|raw|d|wiff|htrms)$", re.IGNORECASE)
+_IS_IMPUTED_COLUMN = "EG.IsImputed"
 
 
 class SpectronautPgAdapter(SpectronautBaseAdapter):
@@ -52,6 +54,7 @@ class SpectronautPgAdapter(SpectronautBaseAdapter):
         creator: str = "spectronaut",
     ) -> None:
         """Run the Spectronaut report -> pg.parquet conversion."""
+        self._require_view(spectronaut_report, PG)
         self._load_spectronaut_report(spectronaut_report)
 
         report_cols = self._get_report_columns()
@@ -59,7 +62,7 @@ class SpectronautPgAdapter(SpectronautBaseAdapter):
 
         runs = self._get_unique_runs()
 
-        with PgWriter(output_path, creator=creator, compression=self._compression) as writer:
+        with PgWriter(output_path, creator=creator, struct_tables="spectronaut") as writer:
             for i in range(0, len(runs), file_num):
                 batch_runs = runs[i : i + file_num]
                 self.logger.info("Processing PG runs %d-%d of %d", i + 1, min(i + file_num, len(runs)), len(runs))
@@ -98,10 +101,10 @@ class SpectronautPgAdapter(SpectronautBaseAdapter):
         ]
 
         # Optional columns
-        qv_col = r.get("qvalue")
+        qv_col = r.get("global_qvalue")
         if qv_col and qv_col in report_cols:
             parts.append(f'FIRST(CAST(r."{qv_col}" AS DOUBLE)) AS qvalue')
-        pqv_col = r.get("pg_qvalue_runwise")
+        pqv_col = r.get("pg_qvalue")
         if pqv_col and pqv_col in report_cols:
             parts.append(f'FIRST(CAST(r."{pqv_col}" AS DOUBLE)) AS qvalue_runwise')
         pa_col = r.get("pg_protein_accessions")
@@ -113,6 +116,10 @@ class SpectronautPgAdapter(SpectronautBaseAdapter):
         gg_col = r.get("gg_accessions")
         if gg_col and gg_col in report_cols:
             parts.append(f'FIRST(r."{gg_col}") AS gg_accessions')
+
+        # A group's quantity in a run is imputed when every precursor behind it is.
+        if _IS_IMPUTED_COLUMN in report_cols:
+            parts.append(f'BOOL_AND(TRY_CAST(r."{_IS_IMPUTED_COLUMN}" AS BOOLEAN)) AS is_imputed')
 
         # Peptide counting columns
         seq_col = "PEP.StrippedSequence"
@@ -138,7 +145,7 @@ class SpectronautPgAdapter(SpectronautBaseAdapter):
         run_id = validate_identifier(r["run_file_name"])
 
         stmt = sql_build(
-            "SELECT $select FROM report r WHERE r.$run IN ($ph) AND r.$pg IS NOT NULL GROUP BY r.$pg, r.$run",
+            "SELECT $select FROM report r WHERE r.$run IN ($ph) AND r.$pg IS NOT NULL GROUP BY r.$pg, r.$run ORDER BY r.$run, r.$pg",
             select=select_clause,
             run=run_id,
             ph=placeholders,
@@ -150,7 +157,7 @@ class SpectronautPgAdapter(SpectronautBaseAdapter):
             return []
 
         records: list[dict] = []
-        for _, row in report_df.iterrows():
+        for row in report_df.to_dict("records"):
             rec = self._build_pg_record(row)
             if rec:
                 records.append(rec)
@@ -159,42 +166,27 @@ class SpectronautPgAdapter(SpectronautBaseAdapter):
 
     @staticmethod
     def _extract_pg_names_genes(
-        row: pd.Series,
+        row: dict,
     ) -> tuple[list[str] | None, list[str] | None]:
         """Extract protein names and gene accessions from a PG row."""
         pg_names = None
-        if "pg_names" in row.index and pd.notna(row["pg_names"]):
+        if "pg_names" in row and pd.notna(row["pg_names"]):
             pg_names = str(row["pg_names"]).split(";")
         gg_accessions = None
-        if "gg_accessions" in row.index and pd.notna(row["gg_accessions"]):
+        if "gg_accessions" in row and pd.notna(row["gg_accessions"]):
             gg_accessions = str(row["gg_accessions"]).split(";")
         return pg_names, gg_accessions
 
-    def _build_pg_scores(
-        self,
-        row: pd.Series,
-    ) -> tuple[float | None, float | None, list[dict] | None]:
-        """Build additional_scores and extract q-values from a PG row."""
-        global_qvalue = None
-        if "qvalue" in row.index:
-            global_qvalue = safe_float(row["qvalue"])
-        pg_qvalue = None
-        if "qvalue_runwise" in row.index:
-            pg_qvalue = safe_float(row["qvalue_runwise"])
-
-        additional_scores: list[dict] = []
-        if global_qvalue is not None:
-            additional_scores.append({"score_name": "pg_qvalue", "score_value": global_qvalue, "higher_better": False})
-            self._discovered_scores.add("pg_qvalue")
-        if pg_qvalue is not None:
-            additional_scores.append({"score_name": "pg_qvalue_runwise", "score_value": pg_qvalue, "higher_better": False})
-            self._discovered_scores.add("pg_qvalue_runwise")
-
-        return global_qvalue, pg_qvalue, additional_scores or None
+    @staticmethod
+    def _pg_qvalues(row: dict) -> tuple[float | None, float | None]:
+        """The experiment-wide and run-wise q-values of a PG row, written only as global_qvalue and pg_qvalue."""
+        global_qvalue = safe_float(row["qvalue"]) if "qvalue" in row else None
+        pg_qvalue = safe_float(row["qvalue_runwise"]) if "qvalue_runwise" in row else None
+        return global_qvalue, pg_qvalue
 
     def _build_pg_record(
         self,
-        row: pd.Series,
+        row: dict,
     ) -> Optional[dict]:
         """Build a single PG record from an aggregated row."""
         pg_acc_str = str(row["pg_accessions"])
@@ -208,14 +200,19 @@ class SpectronautPgAdapter(SpectronautBaseAdapter):
         pg_quantity = safe_float(row["pg_quantity"])
         intensities = [{"label": "LFQ", "intensity": pg_quantity}]
 
-        # Q-values and scores
-        global_qvalue, pg_qvalue, additional_scores = self._build_pg_scores(row)
+        global_qvalue, pg_qvalue = self._pg_qvalues(row)
 
         # Peptide counts
-        total_sequences = int(row["total_sequences"]) if "total_sequences" in row.index else 0
-        unique_sequences = int(row["unique_sequences"]) if "unique_sequences" in row.index else 0
-        peptide_count = max(total_sequences, 1)
-        peptides = [{"protein_name": acc, "peptide_count": peptide_count} for acc in pg_accessions]
+        # A protein-level report has no peptide columns.
+        peptides, peptide_counts = [], None
+        if "total_sequences" in row:
+            total_sequences = int(row["total_sequences"])
+            peptide_count = max(total_sequences, 1)
+            peptides = [{"protein_name": acc, "peptide_count": peptide_count} for acc in pg_accessions]
+            peptide_counts = {
+                "unique_sequences": int(row["unique_sequences"]) if "unique_sequences" in row else 0,
+                "total_sequences": total_sequences,
+            }
 
         # is_decoy: Spectronaut normally pre-filters decoys; infer from prefix
         is_decoy = any(acc.startswith(("DECOY_", "decoy_", "rev_", "REV_")) for acc in pg_accessions)
@@ -227,6 +224,7 @@ class SpectronautPgAdapter(SpectronautBaseAdapter):
             "gg_names": gg_accessions,
             "gg_qvalue": None,
             "anchor_protein": anchor_protein,
+            "is_imputed": row["is_imputed"] if pd.notna(row.get("is_imputed")) else None,
             "grouped_runs": [run_file_name],
             "global_qvalue": global_qvalue,
             "pg_qvalue": pg_qvalue,
@@ -235,13 +233,10 @@ class SpectronautPgAdapter(SpectronautBaseAdapter):
             "is_decoy": is_decoy,
             "contaminant": None,
             "peptides": peptides,
-            "peptide_counts": {
-                "unique_sequences": unique_sequences,
-                "total_sequences": total_sequences,
-            },
+            "peptide_counts": peptide_counts,
             "feature_counts": None,
             "sequence_coverage": None,
             "molecular_weight": None,
-            "additional_scores": additional_scores,
+            "additional_scores": None,
             "cv_params": None,
         }

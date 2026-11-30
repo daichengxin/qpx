@@ -2,17 +2,28 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import os
 import re
 from pathlib import Path
 
 import duckdb
 
-from qpx.core.sql import escape_path, sql_build, validate_table
+from qpx.core.sql import escape_path, sql_build, validate_identifier, validate_table
+from qpx.core.struct_lists import STRUCT_LIST_COLUMNS, field_nulls, footer_layouts, is_struct, layout_groups, restore_items
 
 logger = logging.getLogger(__name__)
 
 _SAFE_SET_VALUE = re.compile(r"^[\w./:@\-]+$")
+
+# The characters that make DuckDB read a path as a glob.
+_GLOB_CHARACTERS = re.compile(r"[*?\[]")
+
+# Columns that became list<int32> after files were written. Older files are read
+# in the current shape: mz.scan was a single int32 before it followed the
+# PSM/feature scan convention.
+_SCALAR_TO_LIST_COLUMNS: dict[str, tuple[str, ...]] = {"mz": ("scan",)}
 
 
 def _validate_set_value(value: str, name: str) -> str:
@@ -20,6 +31,77 @@ def _validate_set_value(value: str, name: str) -> str:
     if not _SAFE_SET_VALUE.match(value):
         raise ValueError(f"Invalid character in DuckDB config '{name}': {value!r}")
     return value
+
+
+# Resource settings of the running command (see duckdb_defaults), used by every
+# connection that does not set its own.
+_command_resources: dict[str, str | int | Path | None] = {}
+
+# DuckDB's spill folder of an in-memory database, in the working directory.
+SPILL_FOLDER = ".tmp"
+
+
+@contextlib.contextmanager
+def duckdb_defaults(
+    memory_limit: str | None = None,
+    threads: int | None = None,
+    temp_directory: str | Path | None = None,
+):
+    """Apply these resource settings to the DuckDB connections opened inside the block that do not set their own.
+
+    The settings are process-wide for the duration of the block, so they also reach
+    connections that a command opens in helpers and post-processing steps.
+
+    DuckDB creates the spill folder on the first spill; DuckDB 2.0 removes it only when
+    the connection that created it closes last, so connections sharing it can leave it
+    empty behind. A folder the block created is removed at its end once it is empty.
+    """
+    spill = Path(temp_directory or SPILL_FOLDER)
+    spill_existed = spill.exists()
+    previous = dict(_command_resources)
+    _command_resources.update(memory_limit=memory_limit, threads=threads, temp_directory=temp_directory)
+    try:
+        yield
+    finally:
+        _command_resources.clear()
+        _command_resources.update(previous)
+        if not spill_existed:
+            # Spill files of a connection still open keep the folder.
+            with contextlib.suppress(OSError):
+                spill.rmdir()
+
+
+def _set_resources(
+    conn: duckdb.DuckDBPyConnection,
+    memory_limit: str | None,
+    threads: int | None,
+    temp_directory: str | Path | None = None,
+) -> None:
+    """Apply the given memory limit, thread count and spill directory; ``None`` keeps the command's or DuckDB's default.
+
+    DuckDB defaults to 80% of RAM and one thread per CPU, both capped by a cgroup
+    limit such as a container's CPU or memory quota, and spills an in-memory
+    database to ``.tmp`` in the working directory.
+    """
+    memory_limit = memory_limit or _command_resources.get("memory_limit")
+    threads = threads or _command_resources.get("threads")
+    temp_directory = temp_directory or _command_resources.get("temp_directory")
+    if temp_directory:
+        conn.execute(sql_build("SET temp_directory='$path'", path=escape_path(str(temp_directory))))
+    if memory_limit is not None:
+        conn.execute(
+            sql_build(
+                "SET memory_limit='$val'",
+                val=_validate_set_value(memory_limit, "memory_limit"),
+            )
+        )
+    if threads is None and hasattr(os, "sched_getaffinity"):
+        # DuckDB counts every CPU of the host and ignores the affinity mask that
+        # taskset or a SLURM/LSF cpuset sets, so it would oversubscribe those CPUs.
+        default = conn.execute("SELECT current_setting('threads')").fetchall()[0][0]
+        threads = min(default, len(os.sched_getaffinity(0)))
+    if threads is not None:
+        conn.execute(sql_build("SET threads=$val", val=str(int(threads))))
 
 
 class DuckDBEngine:
@@ -32,132 +114,197 @@ class DuckDBEngine:
 
     def __init__(
         self,
-        memory_limit: str = "16GB",
-        threads: int = 4,
+        memory_limit: str | None = None,
+        threads: int | None = None,
         temp_directory: str | None = None,
         s3_config: dict | None = None,
     ):
-        self._conn = duckdb.connect(":memory:")
-        self._conn.execute(
-            sql_build(
-                "SET memory_limit='$val'",
-                val=_validate_set_value(memory_limit, "memory_limit"),
-            )
-        )
-        self._conn.execute(sql_build("SET threads=$val", val=str(int(threads))))
-        if temp_directory:
-            self._conn.execute(
-                sql_build(
-                    "SET temp_directory='$val'",
-                    val=_validate_set_value(temp_directory, "temp_directory"),
-                )
-            )
+        self._conn = create_connection(memory_limit, threads, temp_directory)
         self._conn.execute("SET enable_progress_bar=true")
         if s3_config is not None:
             self._setup_s3(s3_config)
 
     def _setup_s3(self, config: dict) -> None:
-        """Configure DuckDB httpfs for S3 access."""
+        """Configure DuckDB httpfs for S3 access.
+
+        The settings are GLOBAL so that cursors of the connection, which stream
+        query rows, read S3 too; the in-memory database is this engine's own.
+        """
         self._conn.execute("INSTALL httpfs")
         self._conn.execute("LOAD httpfs")
         if "region" in config:
             self._conn.execute(
                 sql_build(
-                    "SET s3_region='$val'",
+                    "SET GLOBAL s3_region='$val'",
                     val=_validate_set_value(config["region"], "s3_region"),
                 )
             )
         if "access_key_id" in config and "secret_access_key" in config:
             self._conn.execute(
                 sql_build(
-                    "SET s3_access_key_id='$val'",
+                    "SET GLOBAL s3_access_key_id='$val'",
                     val=_validate_set_value(config["access_key_id"], "s3_access_key_id"),
                 )
             )
             self._conn.execute(
                 sql_build(
-                    "SET s3_secret_access_key='$val'",
+                    "SET GLOBAL s3_secret_access_key='$val'",
                     val=_validate_set_value(config["secret_access_key"], "s3_secret_access_key"),
                 )
             )
         if "endpoint" in config:
             self._conn.execute(
                 sql_build(
-                    "SET s3_endpoint='$val'",
+                    "SET GLOBAL s3_endpoint='$val'",
                     val=_validate_set_value(config["endpoint"], "s3_endpoint"),
                 )
             )
         if config.get("anonymous", False):
-            self._conn.execute("SET s3_url_style='path'")
+            self._conn.execute("SET GLOBAL s3_url_style='path'")
 
     @property
     def connection(self) -> duckdb.DuckDBPyConnection:
         return self._conn
 
+    def _column_types(self, relation: str) -> dict[str, str]:
+        """The DuckDB type of each column of *relation* (a view or a query)."""
+        describe = sql_build("SELECT column_name, column_type FROM (DESCRIBE $relation)", relation=relation)
+        return dict(self._conn.execute(describe).fetchall())
+
+    @staticmethod
+    def _select(view: str, source: str, types: dict[str, str], layouts: dict[str, list[dict]], nulls: dict) -> str:
+        """The rows of *source*, with legacy scalar columns and the struct lists of *layouts* read as lists.
+
+        *nulls* is :func:`field_nulls` of the files of *source*.
+        """
+        legacy = [
+            column for column in _SCALAR_TO_LIST_COLUMNS.get(view, ()) if column in types and not types[column].endswith("]")
+        ]
+        replace = [
+            sql_build("CASE WHEN $column IS NULL THEN NULL ELSE [CAST($column AS INTEGER)] END AS $column", column=column)
+            for column in map(validate_identifier, legacy)
+        ] + restore_items(layouts, types, nulls)
+        if not replace:
+            return sql_build("SELECT * FROM $source", source=source)
+        return sql_build("SELECT * REPLACE ($replace) FROM $source", replace=", ".join(replace), source=source)
+
+    def _create_view(self, name: str, files: str, options: str = "", one_file: bool = False) -> None:
+        """Create view *name* over the Parquet *files* (SQL), reading legacy scalar columns and struct lists as lists.
+
+        Files that one ``read_parquet`` cannot read as each file alone, such as
+        files whose footers declare different struct-list layouts, are read group
+        by group (see :func:`layout_groups`) and unioned by name. The footer of a
+        single file is read only once it holds a struct. If the view cannot be
+        restored it is dropped, so that no query reads the files unrestored.
+        """
+        view = validate_table(name)
+        source = sql_build("read_parquet($files$options)", files=files, options=options)
+        plain = sql_build("SELECT * FROM $source", source=source)
+        self._conn.execute(sql_build("CREATE OR REPLACE VIEW $view AS $query", view=view, query=plain))
+        try:
+            query = self._restored(view, files, source, options, one_file)
+            if query != plain:
+                self._conn.execute(sql_build("CREATE OR REPLACE VIEW $view AS $query", view=view, query=query))
+        except Exception:
+            self._conn.execute(sql_build("DROP VIEW IF EXISTS $view", view=view))
+            raise
+
+    def _nulls(self, files: str, layouts: dict[str, list[dict]]) -> dict[str, dict[str, str]]:
+        """:func:`field_nulls` of the Parquet *files* (SQL), read only if they declare struct-list *layouts*."""
+        return field_nulls(self._conn, files) if layouts else {}
+
+    def _restored(self, view: str, files: str, source: str, options: str, one_file: bool) -> str:
+        """The query of *view*, registered over *source*, that reads its legacy scalar columns and struct lists as lists."""
+        types = self._column_types(view)
+        if one_file:
+            # One file is one group; only its declared layouts are needed, and only once it holds a struct.
+            structs = any(is_struct(types.get(column, "")) for column in STRUCT_LIST_COLUMNS)
+            groups = [([], next(iter(footer_layouts(self._conn, files).values()), {}) if structs else {})]
+        elif any(column in types for column in STRUCT_LIST_COLUMNS):
+            groups = layout_groups(self._conn, files)
+        else:
+            groups = [([], {})]
+        if len(groups) == 1:
+            return self._select(view, source, types, groups[0][1], self._nulls(files, groups[0][1]))
+        selects = []
+        for paths, layouts in groups:
+            group = ", ".join(sql_build("'$path'", path=escape_path(path)) for path in paths)
+            group_source = sql_build("read_parquet([$group]$options)", group=group, options=options)
+            group_types = self._column_types(sql_build("SELECT * FROM $source", source=group_source))
+            bare = [column for column in STRUCT_LIST_COLUMNS if is_struct(group_types.get(column, "")) and column not in layouts]
+            if bare:
+                raise ValueError(
+                    f"{paths[0]} holds {', '.join(bare)} as a struct without a qpx.struct_lists layout, "
+                    f"so it cannot be read with the other files of {view}"
+                )
+            selects.append(self._select(view, group_source, group_types, layouts, self._nulls(f"[{group}]", layouts)))
+        return " UNION ALL BY NAME ".join(selects)
+
     def register_parquet(self, name: str, file_path: str | Path) -> None:
         """Register a Parquet file as a lazy DuckDB view."""
-        self._conn.execute(
-            sql_build(
-                "CREATE OR REPLACE VIEW $view AS SELECT * FROM read_parquet('$path')",
-                view=validate_table(name),
-                path=escape_path(str(file_path)),
-            )
-        )
+        self._create_view(name, sql_build("'$path'", path=escape_path(str(file_path))), one_file=True)
 
     def register_parquet_files(self, name: str, file_paths) -> None:
         """Register several Parquet shards as one unioned DuckDB view.
 
-        DuckDB reads the list of files positionally-unioned, matching the S3
-        glob path's behaviour so a multi-shard structure yields the same rows
-        locally and over S3 (bigbio/qpx#252).
+        DuckDB unions the files by column name, matching the S3 glob path so a
+        multi-shard structure yields the same rows locally and over S3
+        (bigbio/qpx#252); a shard without a column reads as null for it.
         """
         paths = list(file_paths)
         if len(paths) == 1:
             self.register_parquet(name, paths[0])
             return
         path_list = ", ".join(f"'{escape_path(str(p))}'" for p in paths)
-        self._conn.execute(
-            sql_build(
-                "CREATE OR REPLACE VIEW $view AS SELECT * FROM read_parquet([$paths])",
-                view=validate_table(name),
-                paths=path_list,
-            )
-        )
+        self._create_view(name, f"[{path_list}]", ", union_by_name=true")
 
     def register_partitioned_parquet(self, name: str, directory: str | Path) -> None:
-        """Register a Hive-partitioned Parquet directory as a DuckDB view."""
+        """Register a Hive-partitioned Parquet directory as a DuckDB view.
+
+        A run name is a string however it looks: autocast, ``1/10`` would be a
+        BIGINT and ``2024-01-15`` a DATE. The partitions are unioned by name, as
+        shards are: read with the types of the first file, a value another file
+        stores as ``DOUBLE`` would read as that file's ``FLOAT``.
+        """
         glob_pattern = str(Path(directory) / "**" / "*.parquet")
-        self._conn.execute(
-            sql_build(
-                "CREATE OR REPLACE VIEW $view AS SELECT * FROM read_parquet('$path', hive_partitioning=true)",
-                view=validate_table(name),
-                path=escape_path(glob_pattern),
-            )
+        hive_types = ", hive_types={'run_file_name': 'VARCHAR'}" if next(Path(directory).rglob("run_file_name=*"), None) else ""
+        self._create_view(
+            name,
+            sql_build("'$path'", path=escape_path(glob_pattern)),
+            ", hive_partitioning=true, union_by_name=true" + hive_types,
         )
 
     def register_s3_parquet(self, name: str, s3_path: str) -> None:
-        """Register an S3 Parquet file as a DuckDB view."""
-        self._conn.execute(
-            sql_build(
-                "CREATE OR REPLACE VIEW $view AS SELECT * FROM read_parquet('$path')",
-                view=validate_table(name),
-                path=escape_path(s3_path),
-            )
-        )
+        """Register an S3 Parquet file, or the files of a glob, as a DuckDB view."""
+        path = sql_build("'$path'", path=escape_path(s3_path))
+        self._create_view(name, path, ", union_by_name=true", one_file=not _GLOB_CHARACTERS.search(s3_path))
 
     def register_view(self, name: str, sql: str) -> None:
-        """Register ``sql`` as a named DuckDB view, without string DDL.
+        """Register ``sql`` as a named DuckDB view.
 
-        The query is turned into a relation via :meth:`connection.sql` and bound
-        to ``name`` through the relation API (``create_view(name, replace=True)``);
-        no ``CREATE VIEW`` text is constructed from ``sql``, so a fixed constant
-        query passed here is not a formatted-SQL construction. ``name`` is
-        validated as a table identifier before use.
+        ``name`` is validated as a table identifier before use. The view is created
+        through ``execute`` rather than the relation API: DuckDB 2.0 refuses a
+        relation while an earlier ``execute`` result on the connection is unread.
         """
         view = validate_table(name)
-        self._conn.sql(sql).create_view(view, replace=True)
+        self._conn.execute(sql_build("CREATE OR REPLACE VIEW $view AS $query", view=view, query=sql))
+
+    def view_columns(self, view: str) -> set[str]:
+        """Names of the columns of ``view``."""
+        describe = sql_build("DESCRIBE $view", view=validate_table(view))
+        return {row[0] for row in self._conn.execute(describe).fetchall()}
+
+    def optional_columns(self, view: str, alias: str, names: tuple[str, ...]) -> str:
+        """Select list for optional columns of ``view``: ``alias.name``, or ``NULL AS name`` when the view lacks it."""
+        present = self.view_columns(view)
+        return ", ".join(f"{alias}.{name}" if name in present else f"NULL AS {name}" for name in names)
 
     def execute(self, sql: str, params=None):
+        """Run ``sql`` through the DB-API cursor.
+
+        Read the result to the end: DuckDB 2.0 refuses relation work on the
+        connection while an ``execute`` result is unread.
+        """
         if params:
             return self._conn.execute(sql, params)
         return self._conn.execute(sql)
@@ -177,9 +324,20 @@ def create_engine(**kwargs) -> DuckDBEngine:
     return DuckDBEngine(**kwargs)
 
 
+def create_connection(
+    memory_limit: str | None = None,
+    threads: int | None = None,
+    temp_directory: str | Path | None = None,
+) -> duckdb.DuckDBPyConnection:
+    """Create an in-memory DuckDB connection with validated resource settings."""
+    conn = duckdb.connect(":memory:")
+    _set_resources(conn, memory_limit, threads, temp_directory)
+    return conn
+
+
 def create_converter_connection(
-    memory_limit: str = "16GB",
-    threads: int = 4,
+    memory_limit: str | None = None,
+    threads: int | None = None,
     temp_directory: str | None = None,
 ) -> duckdb.DuckDBPyConnection:
     """Create a validated DuckDB in-memory connection for converter use.
@@ -187,21 +345,7 @@ def create_converter_connection(
     Unifies DuckDB configuration across converters. Uses the same validation
     as DuckDBEngine to prevent injection via SET values.
     """
-    conn = duckdb.connect(":memory:")
-    conn.execute(
-        sql_build(
-            "SET memory_limit='$val'",
-            val=_validate_set_value(memory_limit, "memory_limit"),
-        )
-    )
-    conn.execute(sql_build("SET threads=$val", val=str(int(threads))))
+    conn = create_connection(memory_limit, threads, temp_directory)
     conn.execute("SET enable_progress_bar=true")
     conn.execute("SET preserve_insertion_order=false")
-    if temp_directory:
-        conn.execute(
-            sql_build(
-                "SET temp_directory='$val'",
-                val=_validate_set_value(temp_directory, "temp_directory"),
-            )
-        )
     return conn

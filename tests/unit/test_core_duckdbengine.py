@@ -1,11 +1,13 @@
 """Tests for QPX core layer: DuckDBEngine, LazyQuery, QueryResult, Parquet I/O."""
 
+import os
+
 import pandas as pd
 import pyarrow as pa
 import pytest
 
 from qpx.core.convert import QueryResult
-from qpx.core.engine import DuckDBEngine, create_engine
+from qpx.core.engine import DuckDBEngine, create_connection, create_engine, duckdb_defaults
 from qpx.core.parquet_io import (
     parquet_row_count,
     read_parquet_metadata,
@@ -78,6 +80,54 @@ def test_duckdb_engine(feature_parquet, tmp_path):
         engine.close()
 
 
+@pytest.mark.skipif(not hasattr(os, "sched_getaffinity"), reason="no CPU affinity API")
+def test_default_threads_follow_cpu_affinity(monkeypatch):
+    """Without a thread count, DuckDB is kept to the CPUs the process may run on."""
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0})
+    engine = DuckDBEngine()
+    try:
+        assert engine.execute("SELECT current_setting('threads')").fetchall()[0][0] == 1
+    finally:
+        engine.close()
+
+
+def test_command_resources_reach_connections_opened_in_the_block(tmp_path):
+    """duckdb_defaults sets memory, threads and the spill folder of connections without their own, until the block ends."""
+    spill = tmp_path / "spill dir"
+    settings = "SELECT current_setting('memory_limit'), current_setting('threads'), current_setting('temp_directory')"
+    with duckdb_defaults(memory_limit="1GiB", threads=1, temp_directory=spill):
+        engine = DuckDBEngine()
+        own = create_connection(threads=2)
+    try:
+        assert engine.execute(settings).fetchall()[0] == ("1.0 GiB", 1, str(spill))
+        assert own.execute("SELECT current_setting('threads')").fetchall()[0][0] == 2
+    finally:
+        engine.close()
+        own.close()
+    after = create_connection()
+    try:
+        assert after.execute("SELECT current_setting('temp_directory')").fetchall()[0][0] == ".tmp"
+    finally:
+        after.close()
+
+
+def test_command_removes_the_spill_folder_it_left_empty(tmp_path, monkeypatch):
+    """A spill folder created inside the block and left empty is removed; one that existed or holds files stays."""
+    monkeypatch.chdir(tmp_path)
+    kept, busy = tmp_path / "kept", tmp_path / "busy"
+    kept.mkdir()
+    # DuckDB creates the folder on its first spill, and DuckDB 2.0 can leave it behind empty.
+    with duckdb_defaults():
+        (tmp_path / ".tmp").mkdir()
+    with duckdb_defaults(temp_directory=kept):
+        pass
+    with duckdb_defaults(temp_directory=busy):
+        busy.mkdir()
+        (busy / "spill.tmp").write_bytes(b"")
+    assert not (tmp_path / ".tmp").exists()
+    assert kept.is_dir() and busy.is_dir()
+
+
 def test_lazy_query(feature_parquet):
     """LazyQuery: count, filter, execute, distinct_values."""
     engine = DuckDBEngine()
@@ -123,31 +173,52 @@ def test_query_result(feature_parquet):
     engine.register_parquet("feature", feature_parquet)
     try:
         # to_df
-        raw = engine.execute("SELECT sequence, charge FROM feature")
-        result = QueryResult(raw)
+        result = QueryResult(engine.connection, "SELECT sequence, charge FROM feature")
         df = result.to_df()
         assert isinstance(df, pd.DataFrame)
         assert len(df) == 3
         assert "sequence" in df.columns
 
         # to_arrow
-        raw = engine.execute("SELECT sequence, charge FROM feature")
-        result = QueryResult(raw)
+        result = QueryResult(engine.connection, "SELECT sequence, charge FROM feature")
         table = result.to_arrow()
         assert isinstance(table, pa.Table)
         assert table.num_rows == 3
+        assert result.to_arrow().num_rows == table.num_rows
 
         # fetchone
-        raw = engine.execute("SELECT COUNT(*) FROM feature")
-        assert QueryResult(raw).fetchone()[0] == 3
+        assert QueryResult(engine.connection, "SELECT COUNT(*) FROM feature").fetchone()[0] == 3
 
         # fetchall
-        raw = engine.execute("SELECT sequence FROM feature ORDER BY sequence")
-        assert len(QueryResult(raw).fetchall()) == 3
+        rows = QueryResult(engine.connection, "SELECT sequence FROM feature ORDER BY sequence").fetchall()
+        assert len(rows) == 3
+        result = QueryResult(engine.connection, "SELECT sequence FROM feature ORDER BY sequence")
+        assert result.fetchone() == rows[0]
+        assert result.fetchall() == rows[1:]
 
         # iter
-        raw = engine.execute("SELECT sequence FROM feature")
-        assert len(list(QueryResult(raw))) == 3
+        assert len(list(QueryResult(engine.connection, "SELECT sequence FROM feature"))) == 3
+
+        # statements run once
+        QueryResult(engine.connection, "CREATE TABLE t AS SELECT 1 AS x").fetchall()
+        QueryResult(engine.connection, "INSERT INTO t VALUES (2)").to_df()
+        assert QueryResult(engine.connection, "SELECT COUNT(*) FROM t").fetchone()[0] == 2
+
+        # a partly read result does not block later reads
+        partial = QueryResult(engine.connection, "SELECT sequence FROM feature")
+        partial.fetchone()
+        assert QueryResult(engine.connection, "SELECT sequence FROM feature").to_arrow().num_rows == 3
+        assert len(partial.fetchall()) == 2
+
+        # rows stream in batches, across other queries on the connection
+        many = QueryResult(engine.connection, "SELECT range AS i FROM range(25000)")
+        assert many.fetchone() == (0,)
+        assert QueryResult(engine.connection, "SELECT COUNT(*) FROM feature").fetchone() == (3,)
+        assert [row[0] for row in many] == list(range(1, 25000))
+
+        # filter narrows the rows of a query
+        charged = QueryResult(engine.connection, "SELECT sequence, charge FROM feature").filter("charge = 2")
+        assert {row[1] for row in charged.fetchall()} == {2}
     finally:
         engine.close()
 

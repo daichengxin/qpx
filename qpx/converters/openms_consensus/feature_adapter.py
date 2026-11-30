@@ -10,23 +10,23 @@ the QPX feature schema. Protein-level quantity is not produced here.
 
 from __future__ import annotations
 
-import ast
 import logging
+import math
 import re
+from collections import defaultdict
 from itertools import chain
 from typing import Optional
 
 from qpx.converters.channel_labels import normalize_label
+from qpx.converters.openms_consensus.channels import Ms1Channels, column_labels, evidence_ratios_by_run, label_state_params
+from qpx.converters.openms_consensus.modifications import localization_scores, to_modifications
 from qpx.converters.openms_consensus.protein_groups import ProteinGroupIndex, identification_identifier
-from qpx.converters.utils import safe_float
+from qpx.converters.openms_consensus.quant_scan import quant_scan_fields
+from qpx.converters.openms_consensus.runs import _run_resolver, _scan_of, column_runs
+from qpx.converters.utils import canonical_accession, mass_error_ppm, safe_float
 from qpx.core.cleavage import count_missed_cleavages
-from qpx.core.files import run_file_stem as _run_stem
 
-# OpenMS isobaric channel labels look like ``tmt6plex_126`` / ``itraq4plex_114``.
 _log = logging.getLogger(__name__)
-
-# OpenMS isobaric channel labels look like ``tmt6plex_126`` / ``itraq4plex_114``.
-_CHANNEL_RE = re.compile(r"(tmt|itraq)\d*plex?_(\d+[NC]?)", re.IGNORECASE)
 
 # Meta values OpenMS uses for the posterior error probability, best first.
 _PEP_META_KEYS = ("Posterior Error Probability_score", "PEP", "pep", "MS:1001493")
@@ -41,27 +41,6 @@ _QVALUE_META_KEYS = ("q-value", "MS:1001491")
 _PEPTIDE_LEVEL_FDR_KEY = "Percolator:peptide_level_fdrs"
 
 
-def mass_error_ppm(calculated_mz, observed_mz) -> float | None:
-    """Relative precursor mass error in ppm, or ``None`` when it is not measurable.
-
-    ``None`` is reserved for values that are absent or not measurable. Both m/z
-    values must be positive: ``feature_records_for_cf`` substitutes 0.0 when the
-    ConsensusFeature carries no m/z, and treating that as a measurement would
-    report roughly -1e6 ppm instead of "not measured".
-
-    An exact match returns ``0.0``, not ``None``. The OpenMS adapters are this
-    helper's only callers and their ``observed_mz`` is a real measurement, so a
-    zero error is a genuine result and must not be suppressed. (A producer that
-    echoed the theoretical m/z back would report a constant 0.0 ppm — but no such
-    producer reaches this function, and the guard cost real measurements.)
-    """
-    if calculated_mz is None or observed_mz is None:
-        return None
-    if calculated_mz <= 0 or observed_mz <= 0:
-        return None
-    return float((observed_mz - calculated_mz) / calculated_mz * 1e6)
-
-
 def sdrf_enzyme(sdrf_path) -> str | None:
     """First enzyme declared in the SDRF's ``comment[cleavage agent details]``.
 
@@ -72,15 +51,10 @@ def sdrf_enzyme(sdrf_path) -> str | None:
     """
     if not sdrf_path:
         return None
-    try:
-        from qpx.core.sdrf import SDRFHandler
+    from qpx.core.sdrf import SDRFHandler
 
-        enzymes = SDRFHandler(str(sdrf_path)).get_enzymes()
-        if enzymes:
-            return str(enzymes[0])
-    except (OSError, KeyError, TypeError, ValueError):
-        _log.debug("Could not load enzyme from SDRF %s", sdrf_path)
-    return None
+    enzymes = SDRFHandler(str(sdrf_path)).get_enzymes()
+    return str(enzymes[0]) if enzymes else None
 
 
 def resolve_enzyme(cm, sdrf_path=None) -> str | None:
@@ -149,14 +123,21 @@ def qvalue_meta_of(hit) -> float | None:
     return None
 
 
+def is_decoy_hit(hit) -> bool:
+    """Whether a peptide/protein hit's ``target_decoy`` meta marks a decoy match.
+
+    OpenMS writes ``target``, ``decoy`` or ``target+decoy``. Only ``decoy`` is a
+    decoy: a peptide that also matches a target protein (``target+decoy``) counts
+    as a target, as in OpenMS FDR estimation and filtering.
+    """
+    return hit.metaValueExists("target_decoy") and str(hit.getMetaValue("target_decoy")).lower() == "decoy"
+
+
 def peptide_level_fdr_identifiers(cm) -> set[str]:
     """Identifiers of the identification runs whose Percolator q-values are peptide-level."""
     identifiers = set()
     for prot in cm.getProteinIdentifications():
-        get_params = getattr(prot, "getSearchParameters", None)
-        if get_params is None:
-            continue
-        params = get_params()
+        params = prot.getSearchParameters()
         if params.metaValueExists(_PEPTIDE_LEVEL_FDR_KEY) and str(params.getMetaValue(_PEPTIDE_LEVEL_FDR_KEY)) in (
             "1",
             "true",
@@ -205,29 +186,19 @@ class PeptideLevelConfidence:
         for pid in pids:
             if not self.applies(pid):
                 continue
+            score_type = str(pid.getScoreType() or "")
             for hit in pid.getHits():
                 key = (identification_identifier(pid) or "", to_proforma(hit.getSequence()))
+                hit_qvalue = qvalue_meta_of(hit)
+                if hit_qvalue is None:
+                    # Without a q-value meta value, a q-value score type makes the hit score the q-value.
+                    hit_qvalue = qvalue_of(hit, score_type)
                 pep, qvalue = self._best.get(key, (None, None))
-                self._best[key] = (_min_or(pep, _scored(pep_of(hit))), _min_or(qvalue, _scored(qvalue_meta_of(hit))))
+                self._best[key] = (_min_or(pep, _scored(pep_of(hit))), _min_or(qvalue, _scored(hit_qvalue)))
 
     def of(self, pid, peptidoform: str) -> tuple[float | None, float | None]:
         """``(PEP, q-value)`` of the peptide's best PSM in ``pid``'s source."""
         return self._best.get((identification_identifier(pid) or "", peptidoform), (None, None))
-
-
-def peptide_level_confidence(cm) -> PeptideLevelConfidence:
-    """Collect the peptide-level confidence of every identification in ``cm`` (one extra pass when streamed)."""
-    confidence = PeptideLevelConfidence(cm)
-    if not confidence:
-        return confidence
-    if hasattr(cm, "iter_all"):
-        for kind, obj in cm.iter_all():
-            confidence.add(obj.getPeptideIdentifications() if kind == "element" else [obj])
-    else:
-        for cf in cm:
-            confidence.add(cf.getPeptideIdentifications())
-        confidence.add(cm.getUnassignedPeptideIdentifications())
-    return confidence
 
 
 def _scored(value: float | None) -> float | None:
@@ -241,38 +212,9 @@ def _min_or(current: float | None, value: float | None) -> float | None:
     return value if current is None else min(current, value)
 
 
-def _canonical_channel(label: Optional[str]) -> str:
-    """Canonicalize an OpenMS map label to the QPX channel label.
-
-    ``tmt6plex_126`` -> ``TMT126``; ``itraq4plex_114`` -> ``ITRAQ114``. Falls back
-    to :func:`normalize_label`, then the raw string, so unknown labels are kept
-    rather than dropped.
-    """
-    if not label:
-        return "LFQ"
-    m = _CHANNEL_RE.search(str(label))
-    if m:
-        family = "TMT" if m.group(1).lower() == "tmt" else "ITRAQ"
-        return normalize_label(f"{family}{m.group(2).upper()}")
-    return normalize_label(str(label))
-
-
-def _map_label(raw_label) -> str:
-    """Resolve a consensusXML map label to a QPX channel, or ``LFQ``.
-
-    Detection is by the label itself, NOT ``experiment_type``: quantms/OpenMS
-    write ``experiment_type="label-free"`` even for isobaric runs (the maps still
-    carry ``tmt6plex_126`` / ``itraq4plex_114`` labels; label-free maps carry the
-    literal ``"label-free"``). Only a real isobaric channel pattern becomes a
-    channel; everything else (``"label-free"``, empty, unknown) is ``LFQ``.
-    """
-    return _canonical_channel(raw_label) if _CHANNEL_RE.search(str(raw_label or "")) else "LFQ"
-
-
 def consensus_channels(cm) -> set[str]:
-    """Canonical isobaric channels present in the consensusXML maps (excludes LFQ)."""
-    headers = cm.getColumnHeaders()
-    return {lab for i in headers if (lab := _map_label(headers[i].label)) != "LFQ"}
+    """Canonical isobaric and MS1-label channels of the consensusXML maps (excludes LFQ)."""
+    return set(column_labels(cm).values()) - {"LFQ"}
 
 
 def check_channels_vs_sdrf(cm, sdrf_path) -> list[str]:
@@ -310,133 +252,12 @@ def to_proforma(aa_sequence) -> str:
     (``[UNIMOD:737]-THSQEEM[UNIMOD:35]QHMQR``).
     """
     s = aa_sequence.toUniModString().replace("UniMod:", "UNIMOD:")
+    if "(" not in s:
+        return s  # unmodified
     s = re.sub(r"^\.\(([^)]+)\)", r"[\1]-", s)  # N-terminal
     s = re.sub(r"\.\(([^)]+)\)$", r"-[\1]", s)  # C-terminal
     s = re.sub(r"\(([^)]+)\)", r"[\1]", s)  # internal residue mods
     return s
-
-
-def _parse_site_scores(raw) -> dict[int, float]:
-    """Parse a Luciphor ``Luciphor_site_scores`` UserParam into {position: score}.
-
-    The value is a stringified dict (e.g. ``{1: -31.36, 9: 31.36}``) keyed by
-    1-based amino-acid index. Positional ``None`` values are dropped so a site
-    without a localisation score contributes no score entry.
-    """
-    if not raw:
-        return {}
-    try:
-        parsed = ast.literal_eval(str(raw))
-        if not isinstance(parsed, dict):
-            return {}
-        out = {}
-        for k, v in parsed.items():
-            try:
-                pos = int(k)
-            except (TypeError, ValueError):
-                continue
-            if v is not None:
-                try:
-                    out[pos] = float(v)
-                except (TypeError, ValueError):
-                    pass
-        return out
-    except (ValueError, SyntaxError, TypeError):
-        # Malformed literal (ast.literal_eval) or a non-mapping value -> no scores.
-        return {}
-
-
-def to_modifications(aa_sequence, site_scores: dict[int, list[dict]] | None = None) -> list[dict]:
-    """Convert a pyopenms ``AASequence`` to the QPX ``modifications`` structure.
-
-    Each modification is ``{name, accession, positions: [{position, amino_acid,
-    scores}]}`` — the residue position (1-based) plus, when a site-localisation
-    score dict is supplied, the per-site localisation score(s) (as QPX ``score``
-    structs). N- and C-terminal modifications are reported at position 1 /
-    ``len(sequence)`` with an ``amino_acid`` of ``None`` (no single residue
-    carries them), mirroring ``to_proforma``'s ``[UNIMOD:N]-`` / ``-[UNIMOD:N]``
-    rendering.
-    """
-    mods: list[dict] = []
-    seen: dict[tuple[str, str | None], dict] = {}
-
-    def _add_mod(name: str, accession: str | None, position: int, amino_acid: str | None, scores: list[dict] | None) -> None:
-        key = (name, accession)
-        entry = seen.get(key)
-        if entry is None:
-            entry = {"name": name, "accession": accession, "positions": []}
-            seen[key] = entry
-            mods.append(entry)
-        entry["positions"].append({"position": position, "amino_acid": amino_acid, "scores": scores})
-
-    def _acc(accession) -> str | None:
-        # Normalise pyopenms "UniMod:N" to QPX's canonical "UNIMOD:N".
-        if not accession:
-            return None
-        return str(accession).replace("UniMod:", "UNIMOD:")
-
-    for i in range(aa_sequence.size()):
-        mod = aa_sequence[i].getModification()
-        if not mod:
-            continue
-        _add_mod(
-            mod.getId() or "",
-            _acc(mod.getUniModAccession()),
-            i + 1,
-            aa_sequence[i].getOneLetterCode(),
-            site_scores.get(i + 1) if site_scores else None,
-        )
-
-    nterm = aa_sequence.getNTerminalModification() if hasattr(aa_sequence, "getNTerminalModification") else None
-    if nterm:
-        # N-terminal position is always 0 (amino_acid null); see the QPX
-        # modifications spec.
-        _add_mod(nterm.getId() or "", _acc(nterm.getUniModAccession()), 0, None, None)
-    cterm = aa_sequence.getCTerminalModification() if hasattr(aa_sequence, "getCTerminalModification") else None
-    if cterm:
-        # C-terminal position is always length + 1 (amino_acid null).
-        _add_mod(cterm.getId() or "", _acc(cterm.getUniModAccession()), aa_sequence.size() + 1, None, None)
-    return mods or None
-
-
-# Site-localisation algorithms whose UserParams OpenMS may stamp onto peptide
-# hits: ``<name>_pep_score`` (peptide-level score) and ``<name>_site_scores``
-# (a ``{position: score}`` dict keyed by 1-based residue index). Multiple
-# algorithms may be present in one file (e.g. a run localised by Ascore and
-# another by PhosphoRS), so all matches are collected rather than a single one.
-_LOCALIZATION_ALGORITHMS = ("Luciphor", "Ascore", "PhosphoRS", "AScore")
-
-
-def localization_scores(hit) -> tuple[list[dict] | None, dict[int, list[dict]]]:
-    """Return ``(additional_scores, site_scores)`` from a hit's site-localisation UserParams.
-
-    For each known localisation algorithm present on the hit, ``<Algo>_pep_score``
-    and ``<Algo>_global_flr`` (when present) become ``additional_scores`` entries
-    (the QPX ``score`` struct); ``<Algo>_site_scores`` is parsed into
-    ``{position: [score, ...]}`` so :func:`to_modifications` can attach the
-    per-site localisation score(s) to the matching modification position.
-    """
-    additional: list[dict] = []
-    site_scores: dict[int, list[dict]] = {}
-    for algo in _LOCALIZATION_ALGORITHMS:
-        pep_key = f"{algo}_pep_score"
-        if hit.metaValueExists(pep_key):
-            additional.append(
-                {"score_name": pep_key.lower(), "score_value": float(hit.getMetaValue(pep_key)), "higher_better": None}
-            )
-        flr_key = f"{algo}_global_flr"
-        if hit.metaValueExists(flr_key):
-            additional.append(
-                {"score_name": flr_key.lower(), "score_value": float(hit.getMetaValue(flr_key)), "higher_better": None}
-            )
-        site_key = f"{algo}_site_scores"
-        if hit.metaValueExists(site_key):
-            parsed = _parse_site_scores(hit.getMetaValue(site_key))
-            for pos, score in parsed.items():
-                site_scores.setdefault(pos, []).append(
-                    {"score_name": f"{algo.lower()}_site_score", "score_value": score, "higher_better": None}
-                )
-    return (additional or None), site_scores
 
 
 def load_consensus_map(consensusxml_path: str):
@@ -456,16 +277,13 @@ def load_consensus_map(consensusxml_path: str):
 def _pid_scans(pid) -> list[int]:
     """Scan numbers parsed from one identification's spectrum reference.
 
-    Uses the shared parser in :mod:`psm_adapter` (imported lazily to avoid a
-    circular import — psm_adapter imports this module) so feature.scan and
+    Uses the parser of :mod:`runs` that the psm view uses, so feature.scan and
     psm.scan are produced by the same logic, including all native ID components
     and the deterministic surrogate fallback.
     """
     ref = pid.getSpectrumReference() if hasattr(pid, "getSpectrumReference") else ""
     if not ref and pid.metaValueExists("spectrum_reference"):
         ref = pid.getMetaValue("spectrum_reference")
-    from qpx.converters.openms_consensus.psm_adapter import _scan_of
-
     return _scan_of(ref)
 
 
@@ -533,9 +351,12 @@ def _confidence_by_run(
 def _group_subfeatures_by_run(cf, map_info: dict[int, tuple[str, str]]) -> dict[str, dict]:
     """Group a consensus feature's sub-feature intensities by run.
 
-    For isobaric, one run carries several channel maps (same rt); for label-free,
-    one map == one run. One entry per label — if a channel is linked twice, keep
-    the max rather than emit it twice (which would double-count downstream).
+    For isobaric and MS1-labelled, one run carries several channel maps; for
+    label-free, one map == one run. One entry per label — if a channel is linked
+    twice, keep the max rather than emit it twice (which would double-count
+    downstream). ``rt`` and ``mz`` come from the run's first element in map order,
+    the lightest measured partner of an MS1-label multiplet; an isobaric element's
+    m/z is its reporter ion's.
     """
     by_run: dict[str, dict] = {}
     for sub in cf.getFeatureList():
@@ -545,7 +366,9 @@ def _group_subfeatures_by_run(cf, map_info: dict[int, tuple[str, str]]) -> dict[
         run, label = map_info.get(sub.getMapIndex(), (None, None))
         if run is None:
             continue
-        entry = by_run.setdefault(run, {"rt": float(sub.getRT()), "labels": {}})
+        entry = by_run.setdefault(run, {"rt": float(sub.getRT()), "mz": float(sub.getMZ()), "labels": {}, "channels": {}})
+        if intensity > entry["labels"].get(label, 0.0):
+            entry["channels"][label] = {"label": label, "mz": float(sub.getMZ()), "rt": float(sub.getRT())}
         entry["labels"][label] = max(entry["labels"].get(label, 0.0), intensity)
     return by_run
 
@@ -573,10 +396,9 @@ def consensus_features_to_records(
     # reports missed_cleavages too. Without it a caller of the library API got a
     # null column while the same data through the CLI got a value.
     enzyme = resolve_enzyme(cm, sdrf_path)
-    from qpx.converters.openms_consensus.psm_adapter import _run_resolver
-
     resolve_run = _run_resolver(cm)
     removed, confidence = identification_context(cm)
+    ms1 = Ms1Channels(cm, column_runs(cm))
     records: list[dict] = []
     for cf in cm:
         records.extend(
@@ -589,62 +411,33 @@ def consensus_features_to_records(
                 resolve_run=resolve_run,
                 removed_pids=removed_same_peptide_ids(cf, removed),
                 confidence=confidence,
+                ms1=ms1,
             )
         )
     return records
 
 
-def primary_run_stems(protein_identification) -> list[str]:
-    """Run stems of one ProteinIdentification's primary MS run paths (``spectra_data``), in order."""
-    get_paths = getattr(protein_identification, "getPrimaryMSRunPath", None)
-    if get_paths is None:
-        return []
-    paths: list = []
-    try:
-        get_paths(paths)  # pyopenms < 3.6 fills an output list
-    except TypeError:
-        paths = get_paths()  # pyopenms >= 3.6 returns the paths
-    return [_run_stem(p.decode() if isinstance(p, (bytes, bytearray)) else str(p)) for p in paths]
-
-
-def column_runs(cm) -> dict[int, str]:
-    """Map index -> run_file_name from the consensusXML column headers.
-
-    The single source of the column -> run mapping for every adapter. A lone column
-    without a filename (a single-run map promoted by FileConverter) takes the one
-    primary MS run all ProteinIdentifications record, when there is exactly one.
-    """
-    headers = cm.getColumnHeaders()
-    runs = {idx: _run_stem(headers[idx].filename) for idx in headers}
-    if len(runs) == 1 and not next(iter(runs.values())):
-        id_runs = {run for prot in cm.getProteinIdentifications() for run in primary_run_stems(prot)}
-        if len(id_runs) == 1:
-            runs = dict.fromkeys(runs, id_runs.pop())
-    return runs
-
-
 def feature_map_info(cm) -> dict[int, tuple[str, str]]:
     """Map index -> (run_file_name, label) from the consensusXML column headers.
 
-    Label comes from the map label itself (isobaric channel -> canonical, else
-    LFQ) — experiment_type is unreliable (quantms writes "label-free" for TMT).
+    Label comes from the map labels themselves (see :func:`column_labels`) —
+    experiment_type is unreliable (quantms writes "label-free" for TMT).
     """
-    headers = cm.getColumnHeaders()
     runs = column_runs(cm)
-    return {idx: (runs[idx], _map_label(headers[idx].label)) for idx in headers}
+    return {idx: (runs[idx], label) for idx, label in column_labels(cm).items()}
 
 
 def _protein_group_fields(pid, group_map, group_meta) -> dict:
     """Attach metadata only after resolving the identification's protein group."""
     accessions = {ev.getProteinAccession() for ev in pid.getHits()[0].getPeptideEvidences()}
     accessions = {acc.decode() if isinstance(acc, bytes) else acc for acc in accessions if acc}
-    if isinstance(group_map, dict):
-        group_map = ProteinGroupIndex.from_groups(group_map.values())
     group = group_map.resolve(accessions, identification_identifier(pid)) if group_map is not None else None
     qvalue, genes = (group_meta or {}).get(group, (None, None)) if group else (None, None)
     return {
-        "anchor_protein": group[0] if group else (next(iter(accessions)) if len(accessions) == 1 else None),
-        "pg_accessions": [{"accession": a, "start": None, "end": None, "pre": None, "post": None} for a in group]
+        "anchor_protein": canonical_accession(group[0] if group else (next(iter(accessions)) if len(accessions) == 1 else None)),
+        "pg_accessions": [
+            {"accession": canonical_accession(a), "start": None, "end": None, "pre": None, "post": None} for a in group
+        ]
         if group
         else None,
         "unique": len(group) == 1 if group else None,
@@ -675,7 +468,7 @@ def _peptide_positions(hit) -> set[tuple[str, int, int]]:
     positions: set[tuple[str, int, int]] = set()
     for evidence in hit.getPeptideEvidences():
         accession = evidence.getProteinAccession()
-        accession = accession.decode() if isinstance(accession, bytes) else accession
+        accession = canonical_accession(accession.decode() if isinstance(accession, bytes) else accession)
         start, end = evidence.getStart(), evidence.getEnd()
         if accession and 0 <= start <= end:
             positions.add((accession, start + 1, end + 1))
@@ -683,7 +476,7 @@ def _peptide_positions(hit) -> set[tuple[str, int, int]]:
 
 
 def _feature_evidence_by_run(pids, map_info, cf_runs, resolve_run):
-    """Collect evidence once per consensus feature, including unresolved source runs."""
+    """Collect evidence once per consensus feature; identifications of no known run are under ``None``."""
     sequence = pids[0].getHits()[0].getSequence()
     by_run: dict[str, dict] = {}
     all_positions: set[tuple[str, int, int]] = set()
@@ -695,11 +488,10 @@ def _feature_evidence_by_run(pids, map_info, cf_runs, resolve_run):
         positions = _peptide_positions(hits[0]) if matches else set()
         all_positions.update(positions)
         run = _pid_run(pid, map_info, cf_runs, resolve_run)
-        if run is not None:
-            evidence = by_run.setdefault(run, {"consistent": True, "has_spectrum": False, "positions": set()})
-            evidence["consistent"] = evidence["consistent"] and matches
-            evidence["has_spectrum"] = evidence["has_spectrum"] or bool(_pid_scans(pid))
-            evidence["positions"].update(positions)
+        evidence = by_run.setdefault(run, {"consistent": True, "has_spectrum": False, "positions": set()})
+        evidence["consistent"] = evidence["consistent"] and matches
+        evidence["has_spectrum"] = evidence["has_spectrum"] or bool(_pid_scans(pid))
+        evidence["positions"].update(positions)
     return by_run, all_positions
 
 
@@ -714,15 +506,19 @@ def _feature_identification_fields(run, protein_fields, evidence_by_run, all_pos
     """
     evidence = evidence_by_run.get(run, {"consistent": False, "has_spectrum": False, "positions": all_positions})
     if run in evidence_by_run and not evidence["consistent"]:
-        return {"id_run_file_name": None, "pg_positions": None}
+        return {"id_run_file_name": None, "identification_type": None, "pg_positions": None}
     members = {entry["accession"] for entry in protein_fields.get("pg_accessions") or []}
     positions = [
         {"protein_accession": acc, "start": start, "end": end}
         for acc, start, end in sorted(evidence["positions"])
         if not members or acc in members
     ]
+    direct = evidence["consistent"] and evidence["has_spectrum"]
+    # A run without identifications of its own was matched in, unless one has no known run.
+    transferred = run not in evidence_by_run and None not in evidence_by_run
     return {
-        "id_run_file_name": run if evidence["consistent"] and evidence["has_spectrum"] else None,
+        "id_run_file_name": run if direct else None,
+        "identification_type": "direct" if direct else "transferred" if transferred else None,
         "pg_positions": positions or None,
     }
 
@@ -733,8 +529,7 @@ _RESOLVED_FROM_KEY = "feature_id"
 
 
 def _cf_unique_id(cf) -> str | None:
-    getter = getattr(cf, "getUniqueId", None)
-    uid = getter() if getter is not None else None
+    uid = cf.getUniqueId()
     return str(uid) if uid else None
 
 
@@ -813,6 +608,77 @@ def _best_removed_per_run(pids, removed, map_info, cf_runs, resolve_run) -> list
     return best
 
 
+def _feature_peptide_fields(cf, hit, enzyme, seq_obj=None) -> dict:
+    """Build peptide, precursor and localisation fields from the supplied sequence or the hit's."""
+    seq_obj = hit.getSequence() if seq_obj is None else seq_obj
+    peptidoform = to_proforma(seq_obj)
+    sequence = seq_obj.toUnmodifiedString()
+    additional_scores, site_scores = localization_scores(hit)
+    modifications = to_modifications(seq_obj, site_scores)
+    charge = int(cf.getCharge() or hit.getCharge() or 0)
+    is_decoy = is_decoy_hit(hit)
+    streamed_consensus_rt = getattr(cf, "consensus_rt", None)
+    consensus_rt = float(cf.getRT() if streamed_consensus_rt is None else streamed_consensus_rt)
+    calculated_mz = float(seq_obj.getMZ(charge)) if charge else None
+    # Missed cleavages are a property of the peptide and the search enzyme, both
+    # of which are in hand; the DIA-NN path already reports them (bigbio/qpx#300).
+    missed = count_missed_cleavages(sequence, enzyme) if enzyme else None
+
+    return {
+        "sequence": sequence,
+        "peptidoform": peptidoform,
+        "modifications": modifications,
+        "charge": charge,
+        "is_decoy": is_decoy,
+        "calculated_mz": calculated_mz,
+        "missed_cleavages": missed,
+        "consensus_rt": consensus_rt,
+        "additional_scores": additional_scores,
+    }
+
+
+def _identified_labels_by_run(pids, map_info, cf_runs, resolve_run, ms1) -> dict[str, list[str]]:
+    """Per run, the labels whose partner was identified by MS/MS, lightest first."""
+    identified: dict[str, set[str]] = defaultdict(set)
+    for pid in pids:
+        run = _pid_run(pid, map_info, cf_runs, resolve_run)
+        for hit in pid.getHits():
+            label = ms1.identified_label(pid, hit, run)
+            if label:
+                identified[run].add(label)
+    return {run: [label for label in ms1.run_labels(run) if label in labels] for run, labels in identified.items()}
+
+
+def _run_mz_fields(calculated_mz: float | None, mz: float) -> dict:
+    """A run's precursor m/z as ``observed_mz``, unless it is the theoretical m/z.
+
+    A sub-feature that OpenMS placed at the peptide's theoretical m/z holds no
+    measurement. The comparison is made in double precision, before ``observed_mz``
+    is stored as float32.
+    """
+    if calculated_mz is not None and math.isclose(mz, calculated_mz, rel_tol=1e-12):
+        return {"observed_mz": None, "mass_error_ppm": None}
+    return {"observed_mz": mz, "mass_error_ppm": mass_error_ppm(calculated_mz, mz)}
+
+
+def _multiplet_fields(record: dict, entry: dict, lightest: str | None) -> dict:
+    """Position of an MS1-label multiplet row: its lightest measured partner.
+
+    ``calculated_mz`` is the run's lightest partner's, including any label, so a
+    mass error exists only when that channel is measured.
+    """
+    measured_lightest = next(iter(entry["labels"]), None) == lightest
+    return {
+        "observed_mz": entry["mz"],
+        "mass_error_ppm": mass_error_ppm(record["calculated_mz"], entry["mz"]) if measured_lightest else None,
+    }
+
+
+def _precursor_mz(cf, entry: dict, ms1) -> float:
+    """The m/z of a run's precursor: isobaric elements sit at their reporter ions, the consensus feature at the precursor."""
+    return entry["mz"] if ms1 or "LFQ" in entry["labels"] else float(cf.getMZ())
+
+
 def feature_records_for_cf(
     cf,
     map_info: dict[int, tuple[str, str]],
@@ -822,6 +688,7 @@ def feature_records_for_cf(
     resolve_run=None,
     removed_pids=None,
     confidence=None,
+    ms1=None,
 ) -> list[dict]:
     """Feature records for one consensus feature (one per run, channels as intensities).
 
@@ -830,6 +697,7 @@ def feature_records_for_cf(
     so ``pg_ids`` is left unset here. ``removed_pids`` are same-peptide
     identifications IDConflictResolver dropped from this feature; the best one of
     each run without a kept identification supplies that run's scan and confidence.
+    ``ms1`` (:class:`Ms1Channels`) adds the multiplet fields of MS1-labelled input.
     """
     pids = cf.getPeptideIdentifications()
     if not pids or not pids[0].getHits():
@@ -842,54 +710,41 @@ def feature_records_for_cf(
     confidence_by_run = _confidence_by_run(pids, map_info, cf_runs=cf_runs, resolve_run=resolve_run, confidence=confidence)
     evidence_by_run, all_positions = _feature_evidence_by_run(pids, map_info, cf_runs, resolve_run)
     hit = pids[0].getHits()[0]
-    seq_obj = hit.getSequence()
-    peptidoform = to_proforma(seq_obj)
-    sequence = seq_obj.toUnmodifiedString()
-    additional_scores, site_scores = localization_scores(hit)
-    modifications = to_modifications(seq_obj, site_scores)
-    charge = int(cf.getCharge() or hit.getCharge() or 0)
-    is_decoy = False
-    if hit.metaValueExists("target_decoy"):
-        is_decoy = "decoy" in str(hit.getMetaValue("target_decoy")).lower()
-    observed_mz = float(cf.getMZ()) if cf.getMZ() else 0.0
-    streamed_consensus_rt = getattr(cf, "consensus_rt", None)
-    consensus_rt = float(cf.getRT() if streamed_consensus_rt is None else streamed_consensus_rt)
-    calculated_mz = float(seq_obj.getMZ(charge)) if charge else observed_mz
+    peptide_fields = _feature_peptide_fields(cf, hit, enzyme)
     protein_fields = _protein_group_fields(pids[0], group_map, group_meta)
     protein_fields_by_run = _protein_groups_by_run(pids, map_info, cf_runs, group_map, group_meta, resolve_run=resolve_run)
     if any(fields != protein_fields for fields in protein_fields_by_run.values()):
         protein_fields = dict.fromkeys(protein_fields)
-    error_ppm = mass_error_ppm(calculated_mz, observed_mz) if charge > 0 else None
-    # Missed cleavages are a property of the peptide and the search enzyme, both
-    # of which are in hand; the DIA-NN path already reports them (bigbio/qpx#300).
-    missed = count_missed_cleavages(sequence, enzyme) if enzyme else None
-
+    identified = _identified_labels_by_run(pids, map_info, cf_runs, resolve_run, ms1) if ms1 else {}
+    ratios = evidence_ratios_by_run(cf, ms1) if ms1 else {}
+    scan_fields = quant_scan_fields(cf)
     records: list[dict] = []
     for run, entry in by_run.items():
         intensities = [{"label": label, "intensity": inten} for label, inten in entry["labels"].items()]
         posterior_error_probability, peptide_qvalue = confidence_by_run.get(run, (None, None))
         run_protein_fields = protein_fields_by_run.get(run, protein_fields)
-        records.append(
-            {
-                "sequence": sequence,
-                "peptidoform": peptidoform,
-                "modifications": modifications,
-                "charge": charge,
-                "run_file_name": run,
-                "scan": scan_by_run.get(run, []),
-                "rt": entry["rt"],
-                "intensities": intensities,
-                "posterior_error_probability": posterior_error_probability,
-                "peptide_qvalue": peptide_qvalue,
-                "is_decoy": is_decoy,
-                "calculated_mz": calculated_mz,
-                "observed_mz": observed_mz,
-                "mass_error_ppm": error_ppm,
-                "missed_cleavages": missed,
-                "consensus_rt": consensus_rt,
-                **run_protein_fields,
-                **_feature_identification_fields(run, run_protein_fields, evidence_by_run, all_positions),
-                "additional_scores": additional_scores,
-            }
-        )
+        record = {
+            **peptide_fields,
+            "run_file_name": run,
+            "scan": scan_by_run.get(run, []),
+            "rt": entry["rt"],
+            **_run_mz_fields(peptide_fields["calculated_mz"], _precursor_mz(cf, entry, ms1)),
+            "intensities": intensities,
+            "posterior_error_probability": posterior_error_probability,
+            "peptide_qvalue": peptide_qvalue,
+            **run_protein_fields,
+            **_feature_identification_fields(run, run_protein_fields, evidence_by_run, all_positions),
+            **scan_fields,
+        }
+        if ms1:
+            lightest = next(iter(ms1.run_labels(run)), None)
+            seq_obj = ms1.lightest_sequence(hit, run)
+            if seq_obj is not None:
+                record.update(_feature_peptide_fields(cf, hit, enzyme, seq_obj))
+            record.update(_multiplet_fields(record, entry, lightest))
+            record["identified_labels"] = identified.get(run)
+            record["channel_details"] = [entry["channels"][label] for label in sorted(entry["channels"])]
+            record["additional_intensities"] = ratios.get(run)
+            record["cv_params"] = label_state_params(hit)
+        records.append(record)
     return records

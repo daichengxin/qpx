@@ -16,6 +16,7 @@ from qpx.writers import (
     PsmWriter,
     RunWriter,
     SampleWriter,
+    encoding,
 )
 from tests.conftest import (
     make_dataset_record,
@@ -60,7 +61,7 @@ def test_writer_footer_metadata(tmp_path):
     assert meta["file_type"] == "feature_file"
     assert meta["creator"] == "test_suite"
     # qpx_version is the on-disk SPEC version, not the package build version.
-    assert meta["qpx_version"] == QPX_SPEC_VERSION == "1.1"
+    assert meta["qpx_version"] == QPX_SPEC_VERSION == "1.3"
     # The package build version is stamped separately for provenance.
     assert "writer_version" in meta
     assert "uuid" in meta
@@ -393,7 +394,7 @@ class TestAtomicWrites:
                 make_feature_record(sequence="SECOND", peptidoform="SECOND"),
             ]
         )
-        writer.write_batch([{"not": "a valid record"}])
+        writer.write_batch([{"charge": "not a charge"}])
 
         with pytest.raises(ValueError):
             writer.close()
@@ -421,8 +422,9 @@ class TestAtomicWrites:
         assert path.read_bytes() == good_bytes
         assert [p.name for p in tmp_path.iterdir()] == [path.name]
 
-    def test_two_writers_in_one_process_do_not_share_a_staging_file(self, tmp_path):
+    def test_two_writers_in_one_process_do_not_share_a_staging_file(self, tmp_path, monkeypatch):
         """The staging name must be unique per writer, not per process."""
+        monkeypatch.setattr(encoding, "ROW_GROUP_ROWS", 1)
         path = tmp_path / "shared.feature.parquet"
         with FeatureWriter(str(path), batch_size=self.BATCH) as first, FeatureWriter(str(path), batch_size=self.BATCH) as second:
             first.write_batch([make_feature_record(sequence="FIRST", peptidoform="FIRST")])

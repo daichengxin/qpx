@@ -6,7 +6,8 @@ import pyarrow.parquet as pq
 import pytest
 from defusedxml.ElementTree import fromstring, tostring
 
-from qpx.converters.openms_consensus import converter
+from qpx.converters.openms_consensus import conversion, converter
+from qpx.writers import encoding
 from qpx.writers.psm import PsmWriter
 from tests.converters.test_openms_consensus import _TMT_CONSENSUSXML
 from tests.converters.test_openms_consensus_native_id import _convert_references
@@ -39,7 +40,7 @@ def test_streaming_declares_format_after_flushing_batches(tmp_path, monkeypatch)
         """Force multiple real Parquet batches from a small fixture."""
 
         def __init__(self, *args, **kwargs):
-            super().__init__(*args, batch_size=1, **kwargs)
+            super().__init__(*args, **{**kwargs, "batch_size": 1})
 
     passes = []
     original = StreamingConsensusMap.iter_all
@@ -48,7 +49,9 @@ def test_streaming_declares_format_after_flushing_batches(tmp_path, monkeypatch)
         passes.append(1)
         yield from original(stream)
 
-    monkeypatch.setattr(converter, "PsmWriter", SmallBatchPsmWriter)
+    monkeypatch.setattr(conversion, "PsmWriter", SmallBatchPsmWriter)
+    # One-row groups, so each batch reaches the file before the format is confirmed.
+    monkeypatch.setattr(encoding, "ROW_GROUP_ROWS", 1)
     monkeypatch.setattr(StreamingConsensusMap, "iter_all", tracked_pass)
     written = _convert_references(tmp_path, ["index=0", "index=1"], streaming=True)
     parquet = pq.ParquetFile(written["psm"])

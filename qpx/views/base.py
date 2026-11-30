@@ -19,8 +19,7 @@ _MAX_CACHE_ENTRIES = 16
 class CachedQueryResult:
     """A pre-materialized query result that supports repeated access.
 
-    Unlike QueryResult (which wraps a one-shot DuckDB cursor), this stores
-    the Arrow table in memory and can be materialized multiple times.
+    QueryResult reruns its query on each materialization; this class keeps the Arrow table in memory.
     """
 
     def __init__(self, arrow_table: pa.Table):
@@ -49,15 +48,21 @@ class BaseView:
 
     def __init__(self, dataset: Dataset):
         self._engine = dataset._engine
+        self._structures = set(dataset.available_structures)
         self._cache: OrderedDict[str, CachedQueryResult] = OrderedDict()
+
+    def _require(self, *structures: str) -> None:
+        """Raise a ValueError naming the structures the dataset lacks for this query."""
+        missing = [name for name in structures if name not in self._structures]
+        if missing:
+            raise ValueError(f"{type(self).__name__} requires the {' and '.join(missing)} structure(s)")
 
     def _execute_cached(self, key: str, sql: str) -> CachedQueryResult:
         """Execute SQL with LRU caching. Returns a reusable CachedQueryResult."""
         if key in self._cache:
             self._cache.move_to_end(key)
             return self._cache[key]
-        result = self._engine.execute(sql)
-        table = result.fetch_arrow_table()
+        table = self._engine.connection.sql(sql).to_arrow_table()
         self._cache[key] = CachedQueryResult(table)
         if len(self._cache) > _MAX_CACHE_ENTRIES:
             self._cache.popitem(last=False)

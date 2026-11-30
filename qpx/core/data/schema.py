@@ -7,60 +7,40 @@ FieldDef is a simple container for a resolved Arrow field.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-# ---------------------------------------------------------------------------
-# Validation result types
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class ValidationIssue:
-    """A single validation issue found during schema validation."""
-
-    structure: str
-    check: str  # "missing_column" | "type_mismatch" | "null_values" | "duplicate_pk"
-    severity: str  # "error" | "warning"
-    column: str | None
-    message: str
-
-
-@dataclass
-class ValidationResult:
-    """Result of validating a structure against its schema."""
-
-    structure: str
-    issues: list[ValidationIssue] = field(default_factory=list)
-
-    @property
-    def is_valid(self) -> bool:
-        """True if no errors (warnings are acceptable)."""
-        return not any(i.severity == "error" for i in self.issues)
-
-    @property
-    def errors(self) -> list[ValidationIssue]:
-        return [i for i in self.issues if i.severity == "error"]
-
-    @property
-    def warnings(self) -> list[ValidationIssue]:
-        return [i for i in self.issues if i.severity == "warning"]
-
-    @property
-    def summary(self) -> str:
-        n_err = len(self.errors)
-        n_warn = len(self.warnings)
-        status = "VALID" if self.is_valid else "INVALID"
-        parts = []
-        if n_err:
-            parts.append(f"{n_err} error{'s' if n_err != 1 else ''}")
-        if n_warn:
-            parts.append(f"{n_warn} warning{'s' if n_warn != 1 else ''}")
-        detail = f" ({', '.join(parts)})" if parts else ""
-        return f"{self.structure}: {status}{detail}"
-
+from qpx.core.data.validation import (
+    _SEQUENCE_EDIT_COLUMNS,
+    _SINGLE_ROW_VIEWS,
+    _VOCABULARIES,
+    ValidationIssue,
+    ValidationResult,
+    _anchor_membership_issues,
+    _anchor_outside_membership,
+    _anchor_without_membership,
+    _bad_score_names,
+    _chromatogram_length_issues,
+    _evidence_fraction_counts,
+    _evidence_fraction_issues,
+    _issue,
+    _modification_candidate_counts,
+    _modification_candidate_issues,
+    _nested_null_count,
+    _nonnullable_paths,
+    _out_of_range_count,
+    _range_issues,
+    _range_values,
+    _rt_monotonic_issues,
+    _score_name_issues,
+    _sequence_edit_counts,
+    _sequence_edit_issues,
+    _vocabulary_count,
+    _vocabulary_issues,
+    _xic_counts,
+)
+from qpx.core.sql import sql_build
 
 # ---------------------------------------------------------------------------
 # Field and schema definitions
@@ -70,7 +50,7 @@ class ValidationResult:
 class FieldDef:
     """A resolved schema field definition."""
 
-    __slots__ = ("name", "arrow_type", "nullable", "optional", "doc")
+    __slots__ = ("name", "arrow_type", "nullable", "optional", "doc", "value_ranges")
 
     def __init__(
         self,
@@ -80,16 +60,31 @@ class FieldDef:
         nullable: bool = True,
         optional: bool = False,
         doc: str = "",
+        value_ranges: dict | None = None,
     ):
         self.name = name
         self.arrow_type = arrow_type
         self.nullable = nullable
         self.optional = optional
         self.doc = doc
+        # Declared (minimum, maximum) by path below the field: () for the field
+        # itself, (name,) for a field of its struct or list-of-struct type.
+        self.value_ranges = value_ranges or {}
 
     def to_arrow_field(self) -> pa.Field:
         metadata = {"doc": self.doc} if self.doc else None
         return pa.field(self.name, self.arrow_type, nullable=self.nullable, metadata=metadata)
+
+
+def _struct_types_compatible(expected: pa.StructType, actual: pa.StructType) -> bool:
+    """Compare field names and types in order; only nullable members at the end may be absent."""
+    if actual.num_fields > expected.num_fields:
+        return False
+    absent = (expected.field(i) for i in range(actual.num_fields, expected.num_fields))
+    if not all(field.nullable for field in absent):
+        return False
+    pairs = ((expected.field(i), actual.field(i)) for i in range(actual.num_fields))
+    return all(ef.name == af.name and _types_compatible(ef.type, af.type) for ef, af in pairs)
 
 
 def _types_compatible(expected: pa.DataType, actual: pa.DataType) -> bool:
@@ -97,6 +92,8 @@ def _types_compatible(expected: pa.DataType, actual: pa.DataType) -> bool:
 
     Parquet does not preserve inner-struct field nullability, so we compare
     types structurally while ignoring the ``nullable`` flag on struct children.
+    A struct written before the specification added nullable members at its end
+    (``run.samples[].channel_role``) stays valid: those members read as null.
     """
     if expected == actual:
         return True
@@ -109,18 +106,8 @@ def _types_compatible(expected: pa.DataType, actual: pa.DataType) -> bool:
     if isinstance(expected, pa.MapType) and isinstance(actual, pa.MapType):
         return _types_compatible(expected.key_type, actual.key_type) and _types_compatible(expected.item_type, actual.item_type)
 
-    # struct — compare field names, types (ignoring nullable)
     if isinstance(expected, pa.StructType) and isinstance(actual, pa.StructType):
-        if expected.num_fields != actual.num_fields:
-            return False
-        for i in range(expected.num_fields):
-            ef = expected.field(i)
-            af = actual.field(i)
-            if ef.name != af.name:
-                return False
-            if not _types_compatible(ef.type, af.type):
-                return False
-        return True
+        return _struct_types_compatible(expected, actual)
 
     return False
 
@@ -137,42 +124,73 @@ def _canonicalize_primary_key_column(column: pa.ChunkedArray) -> pa.Array | pa.C
     return pa.array(values, type=pa.string())
 
 
-def _scan_format_issues(table: pa.Table, structure: str, severity: str) -> list[ValidationIssue]:
-    """Check a declared PSM format without guessing legacy or Feature encodings."""
-    if structure != "psm" or "scan" not in table.column_names:
-        return []
-    declared = (table.schema.metadata or {}).get(b"scan_format")
-    if not declared:
-        return []
-    scan_format = declared.decode(errors="replace")
-    if scan_format not in {"scan", "index", "nativeId"}:
-        return [
-            ValidationIssue(
-                structure, "scan_format", "warning", "scan", f"Unknown scan_format {scan_format!r}; cardinality not checked"
-            )
-        ]
-    scans = table.column("scan")
-    if not (pa.types.is_list(scans.type) or pa.types.is_large_list(scans.type)):
-        return []  # The existing type check reports this separately.
+_SCAN_FORMATS = ("scan", "index", "nativeId")
+# The column a physical merge adds, naming the dataset a row came from.
+SOURCE_DATASET_COLUMN = "source_dataset"
+# The columns any view may carry beyond its schema: x_<namespace>_<name>.
+EXTENSION_COLUMN_PREFIX = "x_"
+
+
+def _declared_scan_format(schema: pa.Schema, structure: str) -> str | None:
+    """The scan_format a PSM view declares in its footer; None when there is nothing to check."""
+    if structure != "psm" or "scan" not in schema.names:
+        return None
+    declared = (schema.metadata or {}).get(b"scan_format")
+    return declared.decode(errors="replace") if declared else None
+
+
+def _scan_format_bounds(scan_format: str) -> tuple[int, int]:
+    return (2, 4) if scan_format == "nativeId" else (1, 1)
+
+
+def _scan_format_violations(scans: pa.Array | pa.ChunkedArray, scan_format: str) -> int:
+    """Non-empty scan arrays whose component count the declared format does not allow."""
+    if scan_format not in _SCAN_FORMATS or not (pa.types.is_list(scans.type) or pa.types.is_large_list(scans.type)):
+        return 0  # A non-list scan is reported by the type check.
     lengths = pc.call_function("list_value_length", [scans])
-    minimum, maximum = (2, 4) if scan_format == "nativeId" else (1, 1)
+    minimum, maximum = _scan_format_bounds(scan_format)
     outside = pc.call_function(
         "or",
         [pc.call_function("less", [lengths, pa.scalar(minimum)]), pc.call_function("greater", [lengths, pa.scalar(maximum)])],
     )
     invalid = pc.call_function("and", [pc.call_function("greater", [lengths, pa.scalar(0)]), outside])
-    count = pc.call_function("sum", [invalid]).as_py() or 0
+    return pc.call_function("sum", [invalid]).as_py() or 0
+
+
+def _scan_format_issues(scan_format: str | None, count: int, structure: str, severity: str) -> list[ValidationIssue]:
+    """Check a declared PSM format without guessing legacy or Feature encodings."""
+    if scan_format is None:
+        return []
+    if scan_format not in _SCAN_FORMATS:
+        return [
+            _issue(structure, "scan_format", "warning", "scan", f"Unknown scan_format {scan_format!r}; cardinality not checked")
+        ]
     if not count:
         return []
-    return [
-        ValidationIssue(
-            structure,
-            "scan_format",
-            severity,
-            "scan",
-            f"{count} non-empty PSM scan array(s) violate scan_format={scan_format!r}: expected {minimum}–{maximum} components",
+    minimum, maximum = _scan_format_bounds(scan_format)
+    message = f"{count} non-empty PSM scan array(s) violate scan_format={scan_format!r}: expected {minimum}–{maximum} components"
+    return [_issue(structure, "scan_format", severity, "scan", message)]
+
+
+_PG_RUN_DOUBLE_COUNT_SQL = """
+        WITH exploded AS (
+            -- Deduplicate each row's own grouped_runs first (a within-row
+            -- duplicate is already reported by duplicate_grouped_run); this
+            -- way run_double_count measures only cross-row disjointness.
+            -- Key on the canonical (order-independent) group MEMBERSHIP, so
+            -- distinct groups sharing a leader are not conflated.
+            SELECT list_sort(list_distinct(pg_accessions)) AS members, label,
+                   UNNEST(list_distinct(grouped_runs)) AS run
+            FROM pg_validate
+        ),
+        repeated AS (
+            SELECT COUNT(*) AS c
+            FROM exploded
+            GROUP BY members, label, run
+            HAVING COUNT(*) > 1
         )
-    ]
+        SELECT COALESCE(SUM(c - 1), 0) FROM repeated
+        """
 
 
 def _query_pg_referential_issues(
@@ -199,7 +217,7 @@ def _query_pg_referential_issues(
     dup_lists = con.execute(
         "SELECT COUNT(*) FROM pg_validate WHERE grouped_runs IS NOT NULL "
         "AND length(grouped_runs) <> length(list_distinct(grouped_runs))"
-    ).fetchone()[0]
+    ).fetchall()[0][0]
     if dup_lists:
         issues.append(
             ValidationIssue(
@@ -210,27 +228,7 @@ def _query_pg_referential_issues(
                 message=f"{dup_lists} pg row(s) have duplicate raw files within grouped_runs (must be a set of distinct files)",
             )
         )
-    double = con.execute(
-        """
-        WITH exploded AS (
-            -- Deduplicate each row's own grouped_runs first (a within-row
-            -- duplicate is already reported by duplicate_grouped_run); this
-            -- way run_double_count measures only cross-row disjointness.
-            -- Key on the canonical (order-independent) group MEMBERSHIP, so
-            -- distinct groups sharing a leader are not conflated.
-            SELECT list_sort(list_distinct(pg_accessions)) AS members, label,
-                   UNNEST(list_distinct(grouped_runs)) AS run
-            FROM pg_validate
-        ),
-        repeated AS (
-            SELECT COUNT(*) AS c
-            FROM exploded
-            GROUP BY members, label, run
-            HAVING COUNT(*) > 1
-        )
-        SELECT COALESCE(SUM(c - 1), 0) FROM repeated
-        """
-    ).fetchone()[0]
+    double = con.execute(_PG_RUN_DOUBLE_COUNT_SQL).fetchall()[0][0]
     if double:
         issues.append(
             ValidationIssue(
@@ -258,9 +256,9 @@ def _pg_referential_issues(
     if not {"pg_accessions", "grouped_runs", "label"} <= names or len(table) == 0:
         return []
 
-    import duckdb
+    from qpx.core.engine import create_connection
 
-    con = duckdb.connect()
+    con = create_connection()
     try:
         con.register("pg_validate", table)
         return _query_pg_referential_issues(con, structure, severity)
@@ -274,9 +272,9 @@ def pg_referential_issues_from_parquet(
     severity: str,
 ) -> list[ValidationIssue]:
     """Validate PG referential invariants against a file-backed Parquet relation."""
-    import duckdb
+    from qpx.core.engine import create_connection
 
-    con = duckdb.connect()
+    con = create_connection()
     try:
         relation = con.read_parquet(path)
         if not {"pg_accessions", "grouped_runs", "label"} <= set(relation.columns):
@@ -287,68 +285,51 @@ def pg_referential_issues_from_parquet(
         con.close()
 
 
-def _anchor_membership_issues(table: pa.Table, structure: str, severity: str) -> list[ValidationIssue]:
-    """Flag rows that carry an ``anchor_protein`` but no ``pg_accessions`` membership.
+def pg_referential_issues_from_query(con, query: str, structure: str, severity: str) -> list[ValidationIssue]:
+    """Validate PG referential invariants over the rows of *query* on *con*."""
+    con.execute(sql_build("CREATE OR REPLACE TEMP VIEW pg_validate AS $query", query=query))
+    try:
+        return _query_pg_referential_issues(con, structure, severity)
+    finally:
+        con.execute("DROP VIEW pg_validate")
 
-    The protein group (``pg_accessions``) is the analyte and the feature->pg join
-    key (see docs/spec/pg.md -> Protein group semantics); ``anchor_protein`` is only
-    a descriptive representative. A row that has been protein-mapped (non-null
-    ``anchor_protein``) MUST therefore carry its full group membership, otherwise it
-    cannot be attributed to a group. Applies to any view exposing both columns
-    (``feature``, where both are nullable; ``pg`` already requires both).
+
+def pg_quantity_issues(con, query: str, structure: str) -> list[ValidationIssue]:
+    """Warn when the labelled (quantification) rows of a pg view carry no positive intensity.
+
+    A converter that finds no protein quantity in its source writes every
+    intensity null; some converters before qpx 1.4.0 wrote 0 instead. The view
+    is valid but holds no abundance. Identification-only rows have no label
+    and are not counted.
     """
-    names = table.schema.names
-    if "anchor_protein" not in names or "pg_accessions" not in names or len(table) == 0:
-        return []
-    anchor = table.column("anchor_protein")
-    pg = table.column("pg_accessions")
-    # A non-list pg_accessions is a type mismatch already reported by the type check
-    # above; skip here rather than let list_value_length raise on malformed input.
-    if not (pa.types.is_list(pg.type) or pa.types.is_large_list(pg.type)):
-        return []
-    # Non-string anchor_protein is a type mismatch reported elsewhere.
-    if not (pa.types.is_string(anchor.type) or pa.types.is_large_string(anchor.type)):
-        return []
-    # list_value_length is null where pg_accessions is null; fill_null(0) folds a
-    # null membership into "empty" so the boolean logic never propagates nulls.
-    pg_len = pc.fill_null(pc.list_value_length(pg), 0)
-    pg_missing = pc.equal(pg_len, 0)
-    # Blank/whitespace anchors are unset (not a membership violation).
-    anchor_set = pc.greater(pc.utf8_length(pc.utf8_trim_whitespace(pc.fill_null(anchor, ""))), 0)
-    violation = pc.and_(anchor_set, pg_missing)
-    bad = pc.sum(pc.cast(violation, pa.int64())).as_py() or 0
-    if not bad:
-        return []
-    return [
-        ValidationIssue(
-            structure=structure,
-            check="anchor_without_membership",
-            severity=severity,
-            column="pg_accessions",
-            message=(
-                f"{bad} row(s) have anchor_protein set but no pg_accessions "
-                "(protein-group membership). The group is the analyte and the "
-                "feature->pg join key, so a row with a leading protein must carry "
-                "its full pg_accessions membership."
-            ),
+    labelled, quantified = con.execute(
+        sql_build(
+            "SELECT count(label), count(*) FILTER (WHERE isfinite(intensity) AND intensity > 0) FROM ($query)",
+            query=query,
         )
-    ]
+    ).fetchall()[0]
+    if not labelled or quantified:
+        return []
+    message = f"none of the {labelled} labelled pg row(s) has a positive intensity; the source carried no protein quantity"
+    return [_issue(structure, "no_pg_quantity", "warning", "intensity", message)]
 
 
 def _primary_key_issues(
-    table: pa.Table,
+    keys: pa.Table | None,
     primary_key: tuple[str, ...],
     structure: str,
     severity: str,
 ) -> list[ValidationIssue]:
-    """Return a duplicate-key issue when every primary-key column is available."""
-    columns = [column for column in primary_key if column in table.schema.names]
-    if len(columns) != len(primary_key) or len(table) == 0:
+    """Return a duplicate-key issue for the primary-key columns of a whole view.
+
+    *keys* is None when a primary-key column is missing.
+    """
+    if keys is None or keys.num_rows == 0:
         return []
 
-    key_table = pa.table({column: _canonicalize_primary_key_column(table.column(column)) for column in columns})
+    key_table = pa.table({column: _canonicalize_primary_key_column(keys.column(column)) for column in primary_key})
     total_count = len(key_table)
-    unique_count = key_table.group_by(columns).aggregate([]).num_rows
+    unique_count = key_table.group_by(list(primary_key)).aggregate([]).num_rows
     if unique_count == total_count:
         return []
 
@@ -368,6 +349,104 @@ def _primary_key_issues(
     ]
 
 
+# Columns _RowCounts.add reads besides the required, unit-interval and vocabulary
+# ones. Validation streams no other column, so a check that reads a new column
+# must list it here.
+_ROW_CHECK_COLUMNS = (
+    "additional_scores",
+    "anchor_protein",
+    "pg_accessions",
+    "modification_candidates",
+    "evidence_fraction",
+    "alternatives",
+    "scan",
+    "mz",
+    *(column for column, _ in _SEQUENCE_EDIT_COLUMNS.values()),
+)
+
+
+class _RowCounts:
+    """Counts of the checks that read one row at a time, summed over a view's batches."""
+
+    def __init__(self, structure: str, schema: pa.Schema, required: list[str], ranges: dict):
+        names = schema.names
+        self.structure = structure
+        # Top-level columns by name; struct fields below them by path.
+        self.nulls = dict.fromkeys(required, 0)
+        self.ranges = ranges
+        self.out_of_range = dict.fromkeys((path for path in ranges if path[0] in names), 0)
+        self.vocabulary = dict.fromkeys((name for name in _VOCABULARIES.get(structure, {}) if name in names), 0)
+        # Counts of the checks that are not kept per column.
+        self.totals = {
+            "anchor": 0,
+            "anchor_outside": 0,
+            "fractions": (0, 0, 0),
+            "candidates": (0, 0),
+            "edits": (0, 0),
+            "scan": 0,
+            "scores": (0, None),
+            "chromatogram": 0,
+            "rt_monotonic": 0,
+        }
+
+    def add(self, batch: pa.Table | pa.RecordBatch, scan_format: str | None) -> None:
+        """Add one batch's counts."""
+        totals = self.totals
+        for key in self.nulls:
+            if isinstance(key, str):
+                self.nulls[key] += batch.column(key).null_count
+            else:
+                self.nulls[key] += _nested_null_count(batch.column(key[0]), key[1:])
+        totals["anchor"] += _anchor_without_membership(batch)
+        totals["anchor_outside"] += _anchor_outside_membership(batch)
+        for path in self.out_of_range:
+            values = _range_values(batch.column(path[0]), path)
+            if values is not None:
+                self.out_of_range[path] += _out_of_range_count(values, *self.ranges[path])
+        if self.structure == "site":
+            totals["fractions"] = tuple(a + b for a, b in zip(totals["fractions"], _evidence_fraction_counts(batch)))
+        totals["candidates"] = tuple(a + b for a, b in zip(totals["candidates"], _modification_candidate_counts(batch)))
+        totals["edits"] = tuple(a + b for a, b in zip(totals["edits"], _sequence_edit_counts(batch, self.structure)))
+        chromatogram, rt_monotonic = _xic_counts(batch, self.structure)
+        totals["chromatogram"] += chromatogram
+        totals["rt_monotonic"] += rt_monotonic
+        for name in self.vocabulary:
+            self.vocabulary[name] += _vocabulary_count(batch.column(name), _VOCABULARIES[self.structure][name])
+        if scan_format is not None:
+            totals["scan"] += _scan_format_violations(batch.column("scan"), scan_format)
+        if "additional_scores" in batch.schema.names:
+            bad = _bad_score_names(batch.column("additional_scores"))
+            count, example = totals["scores"]
+            totals["scores"] = (count + len(bad), example or (bad[0].as_py() if len(bad) else None))
+
+    def null_issues(self, rows: int, severity: str) -> list[ValidationIssue]:
+        """Issues for the non-nullable columns that hold nulls."""
+        issues = []
+        for key, count in self.nulls.items():
+            if not count:
+                continue
+            if isinstance(key, str):
+                message = f"Column '{key}' is non-nullable but contains {count} null value(s) out of {rows} rows"
+            else:
+                message = f"Field '{'.'.join(key)}' is non-nullable but contains {count} null value(s)"
+            issues.append(_issue(self.structure, "null_values", severity, key if isinstance(key, str) else key[0], message))
+        return issues
+
+    def value_issues(self, severity: str) -> list[ValidationIssue]:
+        """Issues from the value checks counted over the batches."""
+        return [
+            *_anchor_membership_issues(self.totals["anchor"], self.totals["anchor_outside"], self.structure, severity),
+            *_range_issues(self.out_of_range, self.ranges, self.structure, severity),
+            *_evidence_fraction_issues(self.totals["fractions"], self.structure, severity),
+            *_vocabulary_issues(self.vocabulary, self.structure, severity),
+            *_modification_candidate_issues(self.totals["candidates"], self.structure, severity),
+            *_sequence_edit_issues(self.totals["edits"], self.structure, severity),
+            *_score_name_issues(*self.totals["scores"], self.structure),
+            *_chromatogram_length_issues(self.totals["chromatogram"], self.structure, severity),
+            *_rt_monotonic_issues(self.totals["rt_monotonic"], self.structure, severity),
+        ]
+
+
 class ViewSchema:
     """Schema for a QPX view, loaded from YAML."""
 
@@ -377,7 +456,6 @@ class ViewSchema:
         file_type: str,
         primary_key: list[str],
         fields: dict[str, FieldDef],
-        doc: str = "",
         extra_columns: bool = False,
         identity_composite: list[str] | None = None,
     ):
@@ -385,7 +463,6 @@ class ViewSchema:
         self._file_type = file_type
         self._primary_key = tuple(primary_key)
         self._fields = fields
-        self._doc = doc
         self._extra_columns = extra_columns
         self._identity_composite = tuple(identity_composite) if identity_composite else None
         self._arrow_schema_cache: pa.Schema | None = None
@@ -401,11 +478,21 @@ class ViewSchema:
         return self._view_name
 
     @property
+    def file_type(self) -> str:
+        """The file_type a file of this view declares in its footer."""
+        return self._file_type
+
+    @property
     def identity_composite(self) -> tuple[str, ...] | None:
         """Composite of existing fields the single-column identity id is derived
         from, as declared by the schema's ``identity_composite`` key. ``None``
         for views without a derived identity (mz, run, sample, ...)."""
         return self._identity_composite
+
+    @property
+    def value_ranges(self) -> dict[tuple[str, ...], tuple]:
+        """Declared (minimum, maximum) by column path: a field, or a field of its struct or list-of-struct type."""
+        return {(name, *sub): bounds for name, fdef in self._fields.items() for sub, bounds in fdef.value_ranges.items()}
 
     @property
     def __name__(self) -> str:
@@ -423,14 +510,25 @@ class ViewSchema:
             self._arrow_schema_cache = pa.schema(arrow_fields)
         return self._arrow_schema_cache
 
+    def undeclared_columns(self, names) -> set[str]:
+        """Those of *names* that are neither in the schema nor a sanctioned extra column."""
+        if self._extra_columns:
+            return set()
+        known = {*self.get_arrow_schema().names, SOURCE_DATASET_COLUMN}
+        return {name for name in names if name not in known and not name.startswith(EXTENSION_COLUMN_PREFIX)}
+
     def get_extended_arrow_schema(self, extra_column_names: list[str]) -> pa.Schema:
         """Return the base schema extended with additional string columns.
 
-        Only allowed when ``extra_columns=True`` in the YAML spec.
-        Extra columns are appended as nullable ``pa.string()`` fields.
+        Only allowed when ``extra_columns=True`` in the YAML spec, except for
+        ``source_dataset``, which a merge adds to every view, and ``x_<namespace>_<name>``
+        extension columns. Extra columns are appended as nullable ``pa.string()`` fields.
         """
-        if not self._extra_columns:
-            raise ValueError(f"Schema '{self._view_name}' does not allow extra columns")
+        refused = sorted(self.undeclared_columns(extra_column_names))
+        if refused:
+            raise ValueError(
+                f"Schema '{self._view_name}' does not allow the extra columns {refused}: name them x_<namespace>_<name>"
+            )
         base = self.get_arrow_schema()
         known = set(base.names)
         extra_fields = [pa.field(name, pa.string(), nullable=True) for name in extra_column_names if name not in known]
@@ -443,6 +541,12 @@ class ViewSchema:
         yield from self._fields.items()
 
     # --- Validation --------------------------------------------------------
+
+    def validation_columns(self, schema: pa.Schema) -> list[str]:
+        """The columns of *schema* that the row-level checks of validate_batches() read."""
+        needed = {name for name, fdef in self._fields.items() if not fdef.nullable or _nonnullable_paths(fdef.arrow_type)}
+        needed.update(_ROW_CHECK_COLUMNS, (path[0] for path in self.value_ranges), _VOCABULARIES.get(self._view_name, {}))
+        return [name for name in schema.names if name in needed]
 
     def validate(self, table: pa.Table, *, strict: bool = False) -> list[str]:
         """Validate an Arrow table against this schema. Returns list of error strings.
@@ -474,73 +578,76 @@ class ViewSchema:
                 a write-time one. Missing columns and type mismatches are always
                 errors regardless of ``strict``.
         """
+        severity = "error" if strict else "warning"
+        keys = table.select(list(self._primary_key)) if set(self._primary_key) <= set(table.schema.names) else None
+        referential = _pg_referential_issues(table, self._view_name, severity) if self._view_name == "pg" else []
+        return self.validate_batches(table.schema, [table], keys, referential, strict=strict)
+
+    def validate_batches(
+        self,
+        schema: pa.Schema,
+        batches,
+        keys: pa.Table | None,
+        referential: list[ValidationIssue],
+        *,
+        strict: bool = False,
+    ) -> ValidationResult:
+        """Validate a view read as Arrow batches sharing *schema*, with the checks of validate_full().
+
+        The checks that read one row at a time are summed batch by batch, so the
+        whole view is never held at once. Those that span rows or files are passed
+        in for the whole view: *keys* holds its primary-key columns (None when one
+        is missing) and *referential* the issues of its pg references, footers and
+        identity composites.
+        """
         result = ValidationResult(structure=self._view_name)
-        gated_severity = "error" if strict else "warning"
-        expected = self.get_arrow_schema()
+        severity = "error" if strict else "warning"
+        result.issues.extend(self._column_issues(schema))
 
-        # Check 1 & 2: Column presence and type matching
-        for expected_field in expected:
-            if expected_field.name not in table.schema.names:
-                if not self._is_optional(expected_field.name):
-                    result.issues.append(
-                        ValidationIssue(
-                            structure=self._view_name,
-                            check="missing_column",
-                            severity="error",
-                            column=expected_field.name,
-                            message=f"Missing required column: {expected_field.name}",
-                        )
-                    )
-                continue
-            actual = table.schema.field(expected_field.name)
-            if not _types_compatible(expected_field.type, actual.type):
-                result.issues.append(
-                    ValidationIssue(
-                        structure=self._view_name,
-                        check="type_mismatch",
-                        severity="error",
-                        column=expected_field.name,
-                        message=(f"Column '{expected_field.name}': expected {expected_field.type}, got {actual.type}"),
-                    )
-                )
+        required = [name for name, fdef in self._fields.items() if name in schema.names and not fdef.nullable]
+        required += [
+            (name, *path)
+            for name, fdef in self._fields.items()
+            if name in schema.names
+            for path in _nonnullable_paths(fdef.arrow_type)
+        ]
+        counts = _RowCounts(self._view_name, schema, required, self.value_ranges)
+        scan_format = _declared_scan_format(schema, self._view_name)
+        rows = 0
+        for batch in batches:
+            rows += batch.num_rows
+            counts.add(batch, scan_format)
 
-        # Check 3: Null values in non-nullable columns
-        for field_name, fdef in self._fields.items():
-            if field_name not in table.schema.names:
-                continue
-            if not fdef.nullable:
-                col = table.column(field_name)
-                null_count = col.null_count
-                if null_count > 0:
-                    result.issues.append(
-                        ValidationIssue(
-                            structure=self._view_name,
-                            check="null_values",
-                            severity=gated_severity,
-                            column=field_name,
-                            message=(
-                                f"Column '{field_name}' is non-nullable but contains "
-                                f"{null_count} null value(s) out of {len(col)} rows"
-                            ),
-                        )
-                    )
-
-        result.issues.extend(
-            _primary_key_issues(
-                table,
-                self._primary_key,
-                self._view_name,
-                gated_severity,
-            )
-        )
-
-        if self._view_name == "pg":
-            result.issues.extend(_pg_referential_issues(table, self._view_name, gated_severity))
-
-        result.issues.extend(_anchor_membership_issues(table, self._view_name, gated_severity))
-        result.issues.extend(_scan_format_issues(table, self._view_name, gated_severity))
-
+        if self._view_name in _SINGLE_ROW_VIEWS and rows != 1:
+            message = f"The {self._view_name} view has {rows} rows; it must have exactly one"
+            result.issues.append(_issue(self._view_name, "row_count", "error", None, message))
+        result.issues.extend(counts.null_issues(rows, severity))
+        result.issues.extend(_primary_key_issues(keys, self._primary_key, self._view_name, severity))
+        result.issues.extend(referential)
+        result.issues.extend(counts.value_issues(severity))
+        result.issues.extend(_scan_format_issues(scan_format, counts.totals["scan"], self._view_name, severity))
         return result
+
+    def _column_issues(self, schema: pa.Schema) -> list[ValidationIssue]:
+        """Required columns that are missing and columns whose type does not match."""
+        issues = []
+        for expected_field in self.get_arrow_schema():
+            name = expected_field.name
+            if name not in schema.names:
+                if not self._is_optional(name):
+                    issues.append(_issue(self._view_name, "missing_column", "error", name, self._missing_message(name)))
+                continue
+            actual = schema.field(name)
+            if not _types_compatible(expected_field.type, actual.type):
+                message = f"Column '{name}': expected {expected_field.type}, got {actual.type}"
+                issues.append(_issue(self._view_name, "type_mismatch", "error", name, message))
+        return issues
+
+    def _missing_message(self, field_name: str) -> str:
+        fdef = self._fields.get(field_name)
+        if fdef is not None and fdef.nullable:
+            return f"Missing column: {field_name} (its values may be null, but the column must be present)"
+        return f"Missing required column: {field_name}"
 
     def _is_optional(self, field_name: str) -> bool:
         fdef = self._fields.get(field_name)

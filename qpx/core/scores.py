@@ -20,6 +20,8 @@ import logging
 import re
 from typing import Optional
 
+from qpx.core.builtin_scores import BUILTIN_SCORES
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -60,278 +62,6 @@ def normalize_score_name(raw_name: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Built-in cache for scores NOT in PSI-MS OBO
-# ---------------------------------------------------------------------------
-# Only tool-specific scores that have no CV accession, or QPX-internal
-# metrics.  Everything with an MS: accession is resolved from the OBO file.
-
-_BUILTIN_SCORES: dict[str, dict] = {
-    # --- DIA-NN (no MS accessions yet) ---
-    "diann_qvalue": {
-        "ontology_name": "DIA-NN:Q.Value",
-        "ontology_accession": None,
-        "ontology_source": None,
-        "description": "DIA-NN run-level q-value (lower is better)",
-        "higher_better": False,
-    },
-    "precursor_qvalue": {
-        "ontology_name": "DIA-NN:Q.Value",
-        "ontology_accession": None,
-        "ontology_source": None,
-        "description": "DIA-NN run-level precursor q-value (lower is better)",
-        "higher_better": False,
-    },
-    "diann_global_qvalue": {
-        "ontology_name": "DIA-NN:Global.Q.Value",
-        "ontology_accession": None,
-        "ontology_source": None,
-        "description": "DIA-NN global q-value (lower is better)",
-        "higher_better": False,
-    },
-    "diann_cscore": {
-        "ontology_name": "DIA-NN:CScore",
-        "ontology_accession": None,
-        "ontology_source": None,
-        "description": "DIA-NN confidence score (higher is better)",
-        "higher_better": True,
-    },
-    # --- MSFragger / FragPipe (no MS accessions) ---
-    "msfragger_hyperscore": {
-        "ontology_name": "MSFragger:Hyperscore",
-        "ontology_accession": None,
-        "ontology_source": None,
-        "description": "MSFragger hyperscore (higher is better)",
-        "higher_better": True,
-    },
-    "msfragger_expectation": {
-        "ontology_name": "MSFragger:Expectation",
-        "ontology_accession": None,
-        "ontology_source": None,
-        "description": "MSFragger expectation value (lower is better)",
-        "higher_better": False,
-    },
-    # --- Sage (no MS accessions yet) ---
-    "sage_hyperscore": {
-        "ontology_name": "Sage:hyperscore",
-        "ontology_accession": None,
-        "ontology_source": None,
-        "description": "Sage hyperscore (higher is better)",
-        "higher_better": True,
-    },
-    # --- QPX-internal metrics ---
-    "parent_ion_fraction": {
-        "ontology_name": "parent ion fraction",
-        "ontology_accession": None,
-        "ontology_source": None,
-        "description": "Fraction of target peak intensity in isolation window (higher is better)",
-        "higher_better": True,
-    },
-    "consensus_support": {
-        "ontology_name": "consensus support",
-        "ontology_accession": None,
-        "ontology_source": None,
-        "description": "Number of search engines supporting the identification (higher is better)",
-        "higher_better": True,
-    },
-    "precursor_quantification_score": {
-        "ontology_name": "precursor quantification score",
-        "ontology_accession": None,
-        "ontology_source": None,
-        "description": "QuantUMS-derived quantification confidence (higher is better)",
-        "higher_better": True,
-    },
-    # --- DIA-NN additional scores ---
-    "diann_evidence": {
-        "ontology_name": "DIA-NN:Evidence",
-        "ontology_accession": None,
-        "ontology_source": None,
-        "description": "DIA-NN co-elution evidence score (higher is better)",
-        "higher_better": True,
-    },
-    "diann_spectrum_similarity": {
-        "ontology_name": "spectral dot product",
-        "ontology_accession": "MS:1003304",
-        "ontology_source": "MS",
-        "description": "Observed vs library MS2 spectrum similarity (higher is better)",
-        "higher_better": True,
-    },
-    "diann_ms1_profile_corr": {
-        "ontology_name": "DIA-NN:Ms1.Profile.Corr",
-        "ontology_accession": None,
-        "ontology_source": None,
-        "description": "MS1/MS2 chromatographic profile correlation (higher is better)",
-        "higher_better": True,
-    },
-    "diann_mass_evidence": {
-        "ontology_name": "DIA-NN:Mass.Evidence",
-        "ontology_accession": None,
-        "ontology_source": None,
-        "description": "Mass accuracy scoring contribution (higher is better)",
-        "higher_better": True,
-    },
-    "diann_averagine": {
-        "ontology_name": "DIA-NN:Averagine",
-        "ontology_accession": None,
-        "ontology_source": None,
-        "description": "Isotope pattern fit against Averagine model (higher is better)",
-        "higher_better": True,
-    },
-    "diann_quantity_quality": {
-        "ontology_name": "DIA-NN:Quantity.Quality",
-        "ontology_accession": None,
-        "ontology_source": None,
-        "description": "Quantification quality 1/(1+SD) (higher is better)",
-        "higher_better": True,
-    },
-    "diann_lib_qvalue": {
-        "ontology_name": "DIA-NN:Lib.Q.Value",
-        "ontology_accession": "MS:1002354",
-        "ontology_source": "MS",
-        "description": "Library-pass precursor q-value (lower is better)",
-        "higher_better": False,
-    },
-    "diann_lib_pg_qvalue": {
-        "ontology_name": "DIA-NN:Lib.PG.Q.Value",
-        "ontology_accession": "MS:1002373",
-        "ontology_source": "MS",
-        "description": "Library-pass protein group q-value (lower is better)",
-        "higher_better": False,
-    },
-    "diann_protein_qvalue": {
-        "ontology_name": "protein-level q-value",
-        "ontology_accession": "MS:1001869",
-        "ontology_source": "MS",
-        "description": "Protein-level FDR using proteotypic peptides (lower is better)",
-        "higher_better": False,
-    },
-    "diann_decoy_cscore": {
-        "ontology_name": "DIA-NN:Decoy.CScore",
-        "ontology_accession": None,
-        "ontology_source": None,
-        "description": "CScore for paired decoy match (higher is better)",
-        "higher_better": True,
-    },
-    "diann_decoy_evidence": {
-        "ontology_name": "DIA-NN:Decoy.Evidence",
-        "ontology_accession": None,
-        "ontology_source": None,
-        "description": "Evidence score for paired decoy match (higher is better)",
-        "higher_better": True,
-    },
-    "diann_translated_quality": {
-        "ontology_name": "DIA-NN:Translated.Quality",
-        "ontology_accession": None,
-        "ontology_source": None,
-        "description": "plexDIA translation quality (higher is better)",
-        "higher_better": True,
-    },
-    "diann_translated_qvalue": {
-        "ontology_name": "DIA-NN:Translated.Q.Value",
-        "ontology_accession": None,
-        "ontology_source": None,
-        "description": "plexDIA translated q-value (lower is better)",
-        "higher_better": False,
-    },
-    # --- q-value variants used directly by converters ---
-    # Names preserve DIA-NN / tool origin for backward compatibility.
-    "qvalue": {
-        "ontology_name": "q-value (DIA-NN:Q.Value)",
-        "ontology_accession": "MS:1002354",
-        "ontology_source": "MS",
-        "description": "Run-level precursor q-value (DIA-NN Q.Value, lower is better)",
-        "higher_better": False,
-    },
-    "pg_qvalue": {
-        "ontology_name": "protein group q-value (DIA-NN:PG.Q.Value)",
-        "ontology_accession": "MS:1002373",
-        "ontology_source": "MS",
-        "description": "Protein group run-level q-value (DIA-NN PG.Q.Value, lower is better)",
-        "higher_better": False,
-    },
-    "protein_global_qvalue": {
-        "ontology_name": "protein-level global FDR",
-        "ontology_accession": "MS:1001214",
-        "ontology_source": "MS",
-        "description": "Protein global q-value (lower is better)",
-        "higher_better": False,
-    },
-    "global_qvalue": {
-        "ontology_name": "global q-value (DIA-NN:Global.Q.Value)",
-        "ontology_accession": "MS:1002350",
-        "ontology_source": "MS",
-        "description": "Global q-value at experiment level (DIA-NN Global.Q.Value, lower is better)",
-        "higher_better": False,
-    },
-    "pg_global_qvalue": {
-        "ontology_name": "protein group global FDR (DIA-NN:Global.PG.Q.Value)",
-        "ontology_accession": "MS:1001214",
-        "ontology_source": "MS",
-        "description": "Protein group global q-value (DIA-NN Global.PG.Q.Value, lower is better)",
-        "higher_better": False,
-    },
-    # --- Phospho site localization scores ---
-    "phosphors_site_probability": {
-        "ontology_name": "PhosphoRS site probability",
-        "ontology_accession": "MS:1001969",
-        "ontology_source": "MS",
-        "description": "PhosphoRS phosphorylation site probability (higher is better)",
-        "higher_better": True,
-    },
-    "ptmrs_site_probability": {
-        "ontology_name": "ptmRS site probability",
-        "ontology_accession": "MS:1002536",
-        "ontology_source": "MS",
-        "description": "ptmRS PTM site probability (higher is better)",
-        "higher_better": True,
-    },
-    "luciphor_site_probability": {
-        "ontology_name": "Luciphor site probability",
-        "ontology_accession": "MS:1003291",
-        "ontology_source": "MS",
-        "description": "Luciphor PTM site localization probability (higher is better)",
-        "higher_better": True,
-    },
-    "d_score_site_probability": {
-        "ontology_name": "D-Score site probability",
-        "ontology_accession": "MS:1002536",
-        "ontology_source": "MS",
-        "description": "D-Score phospho site localization probability (higher is better)",
-        "higher_better": True,
-    },
-    "phospho_sty_probability": {
-        "ontology_name": "MaxQuant Phospho (STY) probability",
-        "ontology_accession": "MS:1001982",
-        "ontology_source": "MS",
-        "description": "MaxQuant per-site phosphorylation probability (higher is better)",
-        "higher_better": True,
-    },
-    # --- MaxQuant Andromeda scores ---
-    "andromeda_score": {
-        "ontology_name": "Andromeda score",
-        "ontology_accession": "MS:1002338",
-        "ontology_source": "MS",
-        "description": "Andromeda search engine score (higher is better)",
-        "higher_better": True,
-    },
-    "andromeda_delta_score": {
-        "ontology_name": "Andromeda delta score",
-        "ontology_accession": "MS:1003433",
-        "ontology_source": "MS",
-        "description": "Andromeda delta score between best and second-best match (higher is better)",
-        "higher_better": True,
-    },
-    # --- Intensity terms ---
-    "lfq": {
-        "ontology_name": "MaxLFQ intensity",
-        "ontology_accession": None,
-        "ontology_source": None,
-        "description": "Label-free quantification intensity (MaxLFQ algorithm)",
-        "higher_better": True,
-    },
-}
-
-
-# ---------------------------------------------------------------------------
 # PublicOntology-backed CV lookup (lazy singleton)
 # ---------------------------------------------------------------------------
 
@@ -355,21 +85,19 @@ def _get_ontology():
 
 def _lookup_from_obo(normalized_name: str) -> Optional[dict]:
     """Try to resolve a score from the PSI-MS PublicOntology."""
-    try:
-        ontology = _get_ontology()
-    except Exception:
-        return None
-
-    term = ontology.lookup_normalized(normalized_name)
+    term = _get_ontology().lookup_normalized(normalized_name)
     if term is None:
         return None
 
+    higher_better = term["higher_better"]
+    if higher_better is None:
+        higher_better = _direction_from_name(normalize_score_name(term["name"]))
     return {
         "ontology_name": term["name"],
         "ontology_accession": term["accession"],
         "ontology_source": term["source"],
         "description": term["definition"],
-        "higher_better": (term["higher_better"] if term["higher_better"] is not None else True),
+        "higher_better": higher_better,
     }
 
 
@@ -391,7 +119,7 @@ def lookup_score(normalized_name: str) -> Optional[dict]:
         return _lookup_cache[normalized_name]
 
     # 1. Check built-in cache
-    entry = _BUILTIN_SCORES.get(normalized_name)
+    entry = BUILTIN_SCORES.get(normalized_name)
     if entry is not None:
         _lookup_cache[normalized_name] = entry
         return entry
@@ -407,16 +135,33 @@ def lookup_score(normalized_name: str) -> Optional[dict]:
 # ---------------------------------------------------------------------------
 
 
-def is_higher_better(normalized_name: str) -> bool:
+# Most PSI-MS score terms carry no has_order relation. Error rates and
+# probabilities of being wrong are lower-is-better whatever the engine.
+_LOWER_IS_BETTER = re.compile(r"e_?value|expect|q_?value|p_?value|fdr|posterior_error|(?:^|_)pep(?:_|$)")
+# Engine match scores and probabilities of being right are higher-is-better.
+_HIGHER_IS_BETTER = re.compile(r"score$|xcorr|probability$")
+
+
+def _direction_from_name(normalized_name: str) -> Optional[bool]:
+    """Score direction implied by a score's name, ``None`` when the name does not tell."""
+    if _LOWER_IS_BETTER.search(normalized_name):
+        return False
+    if _HIGHER_IS_BETTER.search(normalized_name):
+        return True
+    return None
+
+
+def is_higher_better(normalized_name: str) -> Optional[bool]:
     """Return whether the score with *normalized_name* is higher-is-better.
 
-    Checks built-in cache, then OBO registry. Falls back to ``True``
-    (higher is better) for completely unknown scores.
+    Checks built-in cache, then OBO registry. A score whose direction neither
+    declares is lower-is-better when it is an e-value, q-value, p-value, PEP
+    or FDR, and ``None`` (unknown) otherwise; a consumer must not guess.
     """
     info = lookup_score(normalized_name)
-    if info is not None:
+    if info is not None and info["higher_better"] is not None:
         return info["higher_better"]
-    return True
+    return _direction_from_name(normalized_name)
 
 
 # ---------------------------------------------------------------------------
@@ -424,30 +169,50 @@ def is_higher_better(normalized_name: str) -> bool:
 # ---------------------------------------------------------------------------
 
 # Standard QPX fields with known PSI-MS CV accessions
+_MZ_ARRAY = {
+    "ontology_name": "m/z array",
+    "ontology_accession": "MS:1000514",
+    "ontology_source": "MS",
+    "description": "m/z values of the points",
+}
+_INTENSITY_ARRAY = {
+    "ontology_name": "intensity array",
+    "ontology_accession": "MS:1000515",
+    "ontology_source": "MS",
+    "description": "Intensity values of the points",
+}
+
 _FIELD_CV_MAP: dict[str, dict] = {
+    # PSI-MS has PEP terms only per tool (percolator:PEP, MaxQuant:PEP, ...).
     "posterior_error_probability": {
         "ontology_name": "posterior error probability",
-        "ontology_accession": "MS:1001493",
-        "ontology_source": "MS",
-        "description": "Posterior error probability (PEP) for PSM correctness",
+        "ontology_accession": None,
+        "ontology_source": None,
+        "description": "Posterior error probability (PEP) that the identification is incorrect",
     },
     "observed_mz": {
         "ontology_name": "selected ion m/z",
-        "ontology_accession": "MS:1001475",
+        "ontology_accession": "MS:1000744",
         "ontology_source": "MS",
         "description": "Experimentally measured precursor m/z",
     },
     "calculated_mz": {
-        "ontology_name": "calculated mass to charge ratio",
-        "ontology_accession": "MS:1001234",
+        "ontology_name": "theoretical monoisotopic m/z",
+        "ontology_accession": "MS:1003053",
         "ontology_source": "MS",
         "description": "Theoretically calculated m/z of the peptide",
     },
     "rt": {
-        "ontology_name": "scan start time",
-        "ontology_accession": "MS:1000016",
+        "ontology_name": "retention time",
+        "ontology_accession": "MS:1000894",
         "ontology_source": "MS",
-        "description": "Retention time at peak apex",
+        "description": "Retention time of the precursor",
+    },
+    "scan": {
+        "ontology_name": "scan number",
+        "ontology_accession": "MS:1003057",
+        "ontology_source": "MS",
+        "description": "Scan identifier of the spectrum in its run",
     },
     "charge": {
         "ontology_name": "charge state",
@@ -455,11 +220,23 @@ _FIELD_CV_MAP: dict[str, dict] = {
         "ontology_source": "MS",
         "description": "Precursor ion charge state",
     },
-    "intensity": {
-        "ontology_name": "MS1 feature area",
-        "ontology_accession": "MS:1002498",
+    "instrument": {
+        "ontology_name": "instrument model",
+        "ontology_accession": "MS:1000031",
         "ontology_source": "MS",
-        "description": "Primary precursor intensity",
+        "description": "Instrument model of the run",
+    },
+    "enzymes": {
+        "ontology_name": "cleavage agent name",
+        "ontology_accession": "MS:1001045",
+        "ontology_source": "MS",
+        "description": "Cleavage agents used for the run",
+    },
+    "dissociation_method": {
+        "ontology_name": "dissociation method",
+        "ontology_accession": "MS:1000044",
+        "ontology_source": "MS",
+        "description": "Fragmentation method of the run",
     },
     "missed_cleavages": {
         "ontology_name": "number of missed cleavages",
@@ -491,14 +268,173 @@ _FIELD_CV_MAP: dict[str, dict] = {
         "ontology_source": "MS",
         "description": "Predicted retention time of the peptide (seconds)",
     },
+    "ccs": {
+        "ontology_name": "collisional cross sectional area",
+        "ontology_accession": "MS:1002954",
+        "ontology_source": "MS",
+        "description": "Collisional cross section of the precursor (square angstroms)",
+    },
+    "inverse_ion_mobility": {
+        "ontology_name": "inverse reduced ion mobility",
+        "ontology_accession": "MS:1002815",
+        "ontology_source": "MS",
+        "description": "Inverse reduced ion mobility (1/K0) of the spectrum",
+    },
+    "drift_time": {
+        "ontology_name": "ion mobility drift time",
+        "ontology_accession": "MS:1002476",
+        "ontology_source": "MS",
+        "description": "Ion mobility drift time of the spectrum (milliseconds)",
+    },
+    "compensation_voltage": {
+        "ontology_name": "FAIMS compensation voltage",
+        "ontology_accession": "MS:1001581",
+        "ontology_source": "MS",
+        "description": "FAIMS compensation voltage (volts)",
+    },
+    "centroid": {
+        "ontology_name": "centroid spectrum",
+        "ontology_accession": "MS:1000127",
+        "ontology_source": "MS",
+        "description": "Whether the spectrum is centroided",
+    },
+    "ms_level": {
+        "ontology_name": "ms level",
+        "ontology_accession": "MS:1000511",
+        "ontology_source": "MS",
+        "description": "MS level of the spectrum",
+    },
+    "scan_start_time": {
+        "ontology_name": "scan start time",
+        "ontology_accession": "MS:1000016",
+        "ontology_source": "MS",
+        "description": "Start time of the scan (minutes)",
+    },
+    "ion_injection_time": {
+        "ontology_name": "ion injection time",
+        "ontology_accession": "MS:1000927",
+        "ontology_source": "MS",
+        "description": "Ion injection time of the spectrum (milliseconds)",
+    },
+    "total_ion_current": {
+        "ontology_name": "total ion current",
+        "ontology_accession": "MS:1000285",
+        "ontology_source": "MS",
+        "description": "Total ion current of the spectrum",
+    },
+    "mz_array": _MZ_ARRAY,
+    "intensity_array": _INTENSITY_ARRAY,
+    "anchor_protein": {
+        "ontology_name": "anchor protein",
+        "ontology_accession": "MS:1001591",
+        "ontology_source": "MS",
+        "description": "Representative protein of the protein group",
+    },
+    "sequence_coverage": {
+        "ontology_name": "sequence coverage",
+        "ontology_accession": "MS:1001093",
+        "ontology_source": "MS",
+        "description": "Percent of the protein sequence covered by the identified peptides",
+    },
+    "molecular_weight": {
+        "ontology_name": "molecular mass",
+        "ontology_accession": "MS:1000224",
+        "ontology_source": "MS",
+        "description": "Molecular mass of the protein (kDa)",
+    },
 }
 
-# A shared QPX field name can represent a different level in each view. Resolve
-# those cases through the corresponding score definition rather than attaching
-# precursor-level semantics to a protein-group field.
+# A shared QPX field or score name can represent a different level in each view.
+# Resolve those cases through the corresponding score definition rather than
+# attaching precursor-level semantics to a protein-group field, or PSM-level
+# semantics to the feature score qvalue, which fills precursor_qvalue (scores.md).
 _VIEW_FIELD_SCORE_ALIASES: dict[tuple[str, str], str] = {
     ("pg", "global_qvalue"): "pg_global_qvalue",
+    ("feature", "qvalue"): "precursor_qvalue",
 }
+
+# Fields whose term depends on the view. The rt of a PSM is the time of its MS2
+# scan, that of a trace an array, and a fragment is a product ion; None: the
+# column has no term in that view.
+_VIEW_FIELD_CV_MAP: dict[tuple[str, str], Optional[dict]] = {
+    ("psm", "rt"): {
+        "ontology_name": "scan start time",
+        "ontology_accession": "MS:1000016",
+        "ontology_source": "MS",
+        "description": "Start time of the MS2 scan of the PSM",
+    },
+    ("xic", "rt"): {
+        "ontology_name": "time array",
+        "ontology_accession": "MS:1000595",
+        "ontology_source": "MS",
+        "description": "Retention times of the trace points",
+    },
+    ("xic", "mz"): _MZ_ARRAY,
+    ("mz", "mz"): _MZ_ARRAY,
+    ("xic", "intensity"): _INTENSITY_ARRAY,
+    ("mz", "intensity"): _INTENSITY_ARRAY,
+    ("fragment", "observed_mz"): {
+        "ontology_name": "product ion m/z",
+        "ontology_accession": "MS:1001225",
+        "ontology_source": "MS",
+        "description": "Measured m/z of the fragment",
+    },
+    ("fragment", "intensity"): {
+        "ontology_name": "product ion intensity",
+        "ontology_accession": "MS:1001226",
+        "ontology_source": "MS",
+        "description": "Intensity of the fragment",
+    },
+    ("site", "protein_accession"): {
+        "ontology_name": "protein accession",
+        "ontology_accession": "MS:1000885",
+        "ontology_source": "MS",
+        "description": "Accession of the protein the position refers to",
+    },
+    ("protein", "gene_name"): {
+        "ontology_name": "gene name",
+        "ontology_accession": "MS:1000934",
+        "ontology_source": "MS",
+        "description": "Gene symbol from the FASTA header (GN=)",
+    },
+    ("protein", "sequence"): None,
+    ("pg", "is_decoy"): None,
+    ("site", "is_decoy"): None,
+    ("proteoform", "is_decoy"): None,
+}
+
+_PRECURSOR_INVERSE_ION_MOBILITY = {
+    "ontology_name": "inverse reduced ion mobility",
+    "ontology_accession": "MS:1002815",
+    "ontology_source": "MS",
+    "description": "Inverse reduced ion mobility (1/K0) of the precursor",
+}
+
+# Source columns holding another quantity than the term of their view names: CDAP gives
+# a PSM the retention time at half of its precursor's elution, not the start of the MS2 scan,
+# and older FragPipe conversions wrote 1 - Protein Probability, a ProteinProphet score, as pg_qvalue.
+# A 1/K0 column (MaxQuant, Proteome Discoverer) fixes the kind of ion mobility, which the column leaves open.
+_SOURCE_FIELD_CV_MAP: dict[tuple[str, str, str], Optional[dict]] = {
+    ("psm", "rt", "RTAtPrecursorHalfElution"): _FIELD_CV_MAP["rt"],
+    ("pg", "pg_qvalue", "Protein Probability"): None,
+    ("psm", "ion_mobility", "1/K0"): _PRECURSOR_INVERSE_ION_MOBILITY,
+    ("feature", "ion_mobility", "1/K0"): _PRECURSOR_INVERSE_ION_MOBILITY,
+}
+
+
+def field_cv_term(view: str, field_name: str, source_column: Optional[str] = None) -> Optional[dict]:
+    """Return the term QPX defines for column *field_name* of *view*, or None.
+
+    Typed score columns (psm.qvalue, pg.pg_qvalue, ...) take the term of the
+    built-in score of that name; the PSI-MS OBO is not searched by name. A
+    *source_column* listed in ``_SOURCE_FIELD_CV_MAP`` takes its own term.
+    """
+    if (view, field_name, source_column) in _SOURCE_FIELD_CV_MAP:
+        return _SOURCE_FIELD_CV_MAP[(view, field_name, source_column)]
+    key = (view, field_name)
+    if key in _VIEW_FIELD_CV_MAP:
+        return _VIEW_FIELD_CV_MAP[key]
+    return _FIELD_CV_MAP.get(field_name) or BUILTIN_SCORES.get(_VIEW_FIELD_SCORE_ALIASES.get(key, field_name))
 
 
 # ---------------------------------------------------------------------------
@@ -516,7 +452,7 @@ def field_ontology_entries(
     When *resolved_mappings* is provided, produces entries with
     ``source_column_name`` and ``source_tool`` populated from the
     actual converter resolution. Fields in the resolved mapping that
-    have no CV term in ``_FIELD_CV_MAP`` still produce an entry
+    have no term in ``field_cv_term`` still produce an entry
     (with ``ontology_accession=None``).
 
     For backward compatibility, calling without *resolved_mappings*
@@ -530,10 +466,7 @@ def field_ontology_entries(
     Returns:
         List of dicts matching the ``OntologySchema``.
     """
-    try:
-        ontology_version = _get_ontology().version
-    except Exception:
-        ontology_version = None
+    ontology_version = _get_ontology().version
     if ontology_version == "unknown":
         ontology_version = None
 
@@ -542,10 +475,7 @@ def field_ontology_entries(
     if resolved_mappings is not None:
         # New path: produce entries for each resolved field
         for field_name, source_column in sorted(resolved_mappings.items()):
-            cv_info = _FIELD_CV_MAP.get(field_name)
-            if cv_info is None:
-                score_name = _VIEW_FIELD_SCORE_ALIASES.get((view, field_name))
-                cv_info = lookup_score(score_name) if score_name else _lookup_from_obo(field_name)
+            cv_info = field_cv_term(view, field_name, source_column)
             entries.append(
                 {
                     "field_name": field_name,
@@ -563,14 +493,17 @@ def field_ontology_entries(
             )
     else:
         # Backward-compatible path: emit _FIELD_CV_MAP entries
-        for field_name, info in sorted(_FIELD_CV_MAP.items()):
+        for field_name in sorted(_FIELD_CV_MAP):
+            info = field_cv_term(view, field_name)
+            if info is None:
+                continue
             entries.append(
                 {
                     "field_name": field_name,
                     "ontology_name": info["ontology_name"],
                     "ontology_accession": info["ontology_accession"],
                     "ontology_source": info["ontology_source"],
-                    "ontology_version": ontology_version,
+                    "ontology_version": ontology_version if info["ontology_source"] == "MS" else None,
                     "view": view,
                     "description": info["description"],
                     "source_column_name": None,
@@ -578,41 +511,6 @@ def field_ontology_entries(
                 }
             )
 
-    return entries
-
-
-def modification_ontology_entries(
-    modifications_meta: dict,
-    view: str = "psm",
-) -> list[dict]:
-    """Generate ontology.parquet entries for discovered modifications.
-
-    Args:
-        modifications_meta: Dict keyed by accession, values
-            ``(name, list[site], list[position])``.
-        view: The QPX view name.
-
-    Returns:
-        List of dicts matching the ``OntologySchema``.
-    """
-    entries: list[dict] = []
-    for accession, (name, _sites, _positions) in modifications_meta.items():
-        if not accession:
-            continue
-        source = "UNIMOD" if accession.startswith("UNIMOD:") else "MOD"
-        entries.append(
-            {
-                "field_name": name,
-                "ontology_name": name,
-                "ontology_accession": accession,
-                "ontology_source": source,
-                "ontology_version": None,
-                "view": view,
-                "description": f"Modification: {name} ({accession})",
-                "source_column_name": None,
-                "source_tool": None,
-            }
-        )
     return entries
 
 
@@ -633,16 +531,13 @@ def score_ontology_entries(
         List of dicts matching the ``OntologySchema``.
     """
     # Fetch ontology version for provenance tracking
-    try:
-        ontology_version = _get_ontology().version
-    except Exception:
-        ontology_version = None
+    ontology_version = _get_ontology().version
     if ontology_version == "unknown":
         ontology_version = None
 
     entries: list[dict] = []
     for name in sorted(score_names):
-        info = lookup_score(name)
+        info = lookup_score(_VIEW_FIELD_SCORE_ALIASES.get((view, name), name))
         if info is None:
             continue
         entries.append(
@@ -659,3 +554,18 @@ def score_ontology_entries(
             }
         )
     return entries
+
+
+def unresolved_field_entry(field_name: str, view: str) -> dict:
+    """Return the ontology row of an emitted name that no converter mapping or CV term describes."""
+    return {
+        "field_name": field_name,
+        "ontology_name": None,
+        "ontology_accession": None,
+        "ontology_source": None,
+        "ontology_version": None,
+        "view": view,
+        "description": f"{field_name} (no CV term)",
+        "source_column_name": None,
+        "source_tool": None,
+    }

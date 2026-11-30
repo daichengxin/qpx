@@ -28,8 +28,13 @@ class PG(BaseStructure):
         return super().from_file(path, **engine_kwargs)
 
     def by_protein(self, protein: str) -> "PG":
-        """Filter by anchor protein."""
+        """Filter by anchor protein: every group the protein leads, which can be several."""
         return self.filter(f"anchor_protein = '{_escape_sql_string(protein)}'")
+
+    def by_group(self, accessions: list[str]) -> "PG":
+        """Filter to the protein group whose membership is exactly ``accessions``, in any order."""
+        members = ", ".join(f"'{_escape_sql_string(accession)}'" for accession in accessions)
+        return self.filter(f"list_sort(pg_accessions) = list_sort([{members}])")
 
     def by_run(self, run_file_name: str) -> "PG":
         """Filter to protein groups whose grouped_runs contains the given run file."""
@@ -49,10 +54,6 @@ class PG(BaseStructure):
         """Filter to target proteins only (exclude decoys)."""
         return self.filter("is_decoy = false")
 
-    def _intensity_label_field(self) -> str:
-        """The pg view is flattened since 1.1 with a scalar ``label`` column."""
-        return "label"
-
     def protein_intensities(self) -> QueryResult:
         """One row per (protein, label, intensity).
 
@@ -67,4 +68,4 @@ class PG(BaseStructure):
         WHERE label IS NOT NULL""",
             src=self._query.source,
         )
-        return QueryResult(self._engine.execute(stmt))
+        return QueryResult(self._engine.connection, stmt)

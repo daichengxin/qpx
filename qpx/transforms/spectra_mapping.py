@@ -25,15 +25,18 @@ Usage:
 
 from __future__ import annotations
 
+import json
 import logging
-import re
 from pathlib import Path
 from typing import Optional, Union
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
-from qpx.core.scan import scan_from_native_id
+from qpx.core.files import MZML_EXTENSIONS, resolve_mzml_path
+from qpx.core.scan import scan_format_from_native_id, scan_from_native_id
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +48,126 @@ NATIVE_ID_PATTERNS = [
     "index=(?<SCAN>\\d+)",  # Generic index format
     "spectrum=(?<SCAN>\\d+)",  # Alternative format
 ]
+
+# PSI-MS "ion injection time"; pyopenms keeps it on the scan's acquisition.
+_ISOLATION_TARGET = "isolation window target m/z"
+_FILTER_STRING = "filter string"
+_ION_INJECTION_TIME = "MS:1000927"
+
+
+# Peaks per written batch: bounds memory whatever the file size, while keeping row
+# groups large enough to compress well.
+_MZ_BATCH_PEAKS = 10_000_000
+
+
+class _MzRecordWriter:
+    """pyopenms mzML consumer that writes QPX mz records in peak-bounded batches."""
+
+    def __init__(self, writer, build_record):
+        self.acquisition_start: str | None = None
+        self._writer = writer
+        self._build_record = build_record
+        self._records: list[dict] = []
+        self._peaks = 0
+        self._index = 0
+        self.written = 0
+
+    def consume_spectrum(self, spectrum) -> None:
+        """Buffer one spectrum's record; write the batch once it holds enough peaks."""
+        index = self._index
+        self._index += 1
+        record = self._build_record(spectrum, index)
+        if record is None:
+            return
+        self._records.append(record)
+        self._peaks += len(record["mz"])
+        if self._peaks >= _MZ_BATCH_PEAKS:
+            self.flush()
+
+    def flush(self) -> None:
+        """Write the buffered records."""
+        if self._records:
+            self._writer.write_table(pa.Table.from_pylist(self._records, schema=self._writer.arrow_schema))
+            self.written += len(self._records)
+            self._records, self._peaks = [], 0
+
+    def experimental_settings(self, settings) -> None:
+        """Keep the mzML ``startTimeStamp``."""
+        self.acquisition_start = settings.getDateTime().get() or None
+
+    def ignore(self, *_args) -> None:
+        """Expected sizes and chromatograms are not written."""
+
+    # pyopenms MzMLFile.transform calls camelCase consumer hooks; route them here.
+    _HOOKS = {
+        "consumeSpectrum": "consume_spectrum",
+        "consumeChromatogram": "ignore",
+        "setExperimentalSettings": "experimental_settings",
+        "setExpectedSize": "ignore",
+    }
+
+    def __getattr__(self, name):
+        if name in self._HOOKS:
+            return getattr(self, self._HOOKS[name])
+        raise AttributeError(name)
+
+
+def _total_ion_current(spectrum, intensity) -> float:
+    """The scan's reported TIC (MS:1000285); the summed peak intensity when the mzML has none."""
+    if spectrum.metaValueExists("total ion current"):
+        return float(spectrum.getMetaValue("total ion current"))
+    return float(intensity.sum()) if len(intensity) else 0.0
+
+
+def _drift_value(spectrum, unit) -> float | None:
+    """The spectrum's drift value when it is in *unit*; OpenMS holds 1/K0, drift time and FAIMS CV in one slot."""
+    return float(spectrum.getDriftTime()) if spectrum.getDriftTimeUnit() == unit else None
+
+
+def _peak_ion_mobility(spectrum, oms) -> dict:
+    """The per-peak ion mobility array and its unit, for spectra that carry one."""
+    if not spectrum.containsIMData():
+        return {"ion_mobility_array": None, "ion_mobility_array_unit": None}
+    index, unit = spectrum.getIMData()
+    units = {oms.DriftTimeUnit.VSSC: "Vs/cm^2", oms.DriftTimeUnit.MILLISECOND: "ms"}
+    # get_data() is a view into the array object, so the object has to outlive the copy.
+    peak_array = spectrum.getFloatDataArrays()[index]
+    return {"ion_mobility_array": peak_array.get_data().copy(), "ion_mobility_array_unit": units.get(unit)}
+
+
+def _ion_injection_time(spectrum) -> Optional[float]:
+    """Ion injection time (ms) of the scan, None when the mzML does not report it."""
+    for acquisition in spectrum.getAcquisitionInfo():
+        if acquisition.metaValueExists(_ION_INJECTION_TIME):
+            return float(acquisition.getMetaValue(_ION_INJECTION_TIME))
+    return None
+
+
+def _isolation_target(precursor) -> float:
+    """The isolation window target, which differs from the selected ion in a DIA or wide-window scan."""
+    if precursor.metaValueExists(_ISOLATION_TARGET):
+        return float(precursor.getMetaValue(_ISOLATION_TARGET))
+    return float(precursor.getMZ())
+
+
+def _spectrum_cv_params(spectrum) -> list[dict]:
+    """Activation, collision energy, filter string and analyzer of a spectrum, as far as the mzML states them."""
+    params: list[dict] = []
+    if spectrum.metaValueExists(_FILTER_STRING):
+        filter_string = str(spectrum.getMetaValue(_FILTER_STRING))
+        params.append({"cv_name": "filter_string", "cv_value": filter_string})
+        analyzer = filter_string.split(" ", 1)[0]
+        if analyzer.endswith("MS"):
+            params.append({"cv_name": "analyzer", "cv_value": analyzer})
+    for precursor in spectrum.getPrecursors()[:1]:
+        methods = [
+            method.decode() if isinstance(method, bytes) else method for method in precursor.getActivationMethodsAsString()
+        ]
+        if methods:
+            params.append({"cv_name": "activation_method", "cv_value": ";".join(methods)})
+        if precursor.getActivationEnergy() > 0:
+            params.append({"cv_name": "collision_energy", "cv_value": str(precursor.getActivationEnergy())})
+    return params
 
 
 class _MzMLCache:
@@ -149,6 +272,19 @@ class _MzMLCache:
 
         return self._spectrum_arrays(exp.getSpectrum(index))
 
+    def get_spectrum_at(self, mzml_path: str, position: int) -> tuple[int, np.ndarray, np.ndarray]:
+        """The spectrum at a 0-based *position* in an mzML file (``scan_format`` index)."""
+        import pyopenms as oms
+
+        if mzml_path not in self._experiments:
+            exp = oms.MSExperiment()
+            oms.MzMLFile().load(mzml_path, exp)
+            self._experiments[mzml_path] = exp
+        exp = self._experiments[mzml_path]
+        if isinstance(position, int) and 0 <= position < exp.getNrSpectra():
+            return self._spectrum_arrays(exp.getSpectrum(position))
+        return 0, np.array([], dtype=np.float32), np.array([], dtype=np.float32)
+
     @staticmethod
     def _spectrum_arrays(spectrum) -> tuple[int, np.ndarray, np.ndarray]:
         """Return peak arrays with the transform's stable output dtypes."""
@@ -165,6 +301,15 @@ class _MzMLCache:
         self._lookups.clear()
         self._patterns.clear()
         self._component_indices.clear()
+
+
+def _psm_scan_format(psm) -> str | None:
+    """The scan_format a single PSM file declares; several files may declare different ones."""
+    paths = psm.file_paths
+    if len(paths) != 1 or not Path(paths[0]).is_file():
+        return None
+    declared = (pq.read_metadata(paths[0]).metadata or {}).get(b"scan_format")
+    return declared.decode() if declared else None
 
 
 class SpectraMappingTransform:
@@ -191,9 +336,6 @@ class SpectraMappingTransform:
         mapper.write_mz_parquet(dataset, "output.mz.parquet")
     """
 
-    # Common mzML file extensions to try
-    MZML_EXTENSIONS = [".mzML", ".mzml", ".MZML", ".mzML.gz", ".mzml.gz", ".MZML.gz"]
-
     def __init__(
         self,
         mzml_directory: Union[str, Path],
@@ -213,31 +355,7 @@ class SpectraMappingTransform:
 
         self._native_id_pattern = native_id_pattern
         self._cache = _MzMLCache()
-
-    def _resolve_mzml_path(self, run_file_name: str) -> Optional[Path]:
-        """
-        Resolve a run file name to an mzML file path.
-
-        Tries the run file name with common mzML extensions in the configured
-        directory.
-
-        Args:
-            run_file_name: Run file name (without extension).
-
-        Returns:
-            Path to the mzML file, or None if not found.
-        """
-        for ext in self.MZML_EXTENSIONS:
-            candidate = self._mzml_dir / f"{run_file_name}{ext}"
-            if candidate.exists():
-                return candidate
-
-        # Also try the name as-is (might already have extension)
-        candidate = self._mzml_dir / run_file_name
-        if candidate.exists():
-            return candidate
-
-        return None
+        self._acquisition_starts: dict[str, str] = {}
 
     def get_spectrum(
         self,
@@ -255,7 +373,7 @@ class SpectraMappingTransform:
             Tuple of (num_peaks, mz_array, intensity_array).
             Returns (0, empty_array, empty_array) if scan or file not found.
         """
-        mzml_path = self._resolve_mzml_path(run_file_name)
+        mzml_path = resolve_mzml_path(self._mzml_dir, run_file_name)
         if mzml_path is None:
             logger.warning(f"mzML file not found for run: {run_file_name}")
             return 0, np.array([], dtype=np.float32), np.array([], dtype=np.float32)
@@ -270,6 +388,7 @@ class SpectraMappingTransform:
         self,
         run_file_name: str,
         scan_numbers: list[Union[int, tuple[int, ...]]],
+        position: bool = False,
     ) -> list[tuple[int, np.ndarray, np.ndarray]]:
         """
         Get multiple spectra from the same run file.
@@ -280,27 +399,21 @@ class SpectraMappingTransform:
         Args:
             run_file_name: Name of the MS run.
             scan_numbers: Scan numbers or complete native ID component tuples.
+            position: The values are 0-based file positions (``scan_format`` index).
 
         Returns:
             List of (num_peaks, mz_array, intensity_array) tuples.
         """
-        mzml_path = self._resolve_mzml_path(run_file_name)
+        mzml_path = resolve_mzml_path(self._mzml_dir, run_file_name)
         if mzml_path is None:
             logger.warning(f"mzML file not found for run: {run_file_name}")
             empty = np.array([], dtype=np.float32)
             return [(0, empty.copy(), empty.copy()) for _ in scan_numbers]
 
         mzml_str = str(mzml_path)
-        results = []
-        for scan in scan_numbers:
-            result = self._cache.get_spectrum(
-                mzml_str,
-                scan,
-                native_id_pattern=self._native_id_pattern,
-            )
-            results.append(result)
-
-        return results
+        if position:
+            return [self._cache.get_spectrum_at(mzml_str, value) for value in scan_numbers]
+        return [self._cache.get_spectrum(mzml_str, scan, native_id_pattern=self._native_id_pattern) for scan in scan_numbers]
 
     def annotate_dataset_psms(
         self,
@@ -325,6 +438,7 @@ class SpectraMappingTransform:
             raise ValueError("Dataset does not contain PSM data.")
 
         annotated_chunks = []
+        position = _psm_scan_format(dataset.psm) == "index"
 
         for run_files, batch_df in dataset.psm.iter_batches(
             partition_by="run_file_name",
@@ -349,7 +463,7 @@ class SpectraMappingTransform:
                         scan_numbers.append(())
 
                 # Batch-extract spectra for this run
-                spectra = self.get_spectra_batch(run_file, scan_numbers)
+                spectra = self.get_spectra_batch(run_file, scan_numbers, position=position)
 
                 # Add spectral data to DataFrame
                 run_df["num_peaks"] = [s[0] for s in spectra]
@@ -374,7 +488,6 @@ class SpectraMappingTransform:
         dataset,
         output_path: Union[str, Path],
         ms_levels: Optional[list[int]] = None,
-        batch_size: int = 10,
     ) -> Path:
         """
         Write spectral data from mzML files to .mz.parquet format.
@@ -388,7 +501,6 @@ class SpectraMappingTransform:
             output_path: Path for the output .mz.parquet file.
             ms_levels: Optional list of MS levels to include (e.g., [1, 2]).
                 If None, all MS levels are included.
-            batch_size: Number of runs to process before flushing to disk.
 
         Returns:
             Path to the written file.
@@ -408,11 +520,12 @@ class SpectraMappingTransform:
         total_spectra = 0
         with MzWriter(output_path) as writer:
             for run_name in run_file_names:
-                mzml_path = self._resolve_mzml_path(run_name)
+                mzml_path = resolve_mzml_path(self._mzml_dir, run_name)
                 if mzml_path is None:
                     logger.warning("Skipping run %s: mzML file not found", run_name)
                     continue
                 total_spectra += self._write_mzml_spectra(mzml_path, run_name, writer, ms_levels)
+            self._declare_mz_contents(writer, ms_levels)
 
         logger.info("Wrote %d spectra from %d runs to %s", total_spectra, len(run_file_names), output_path)
         return output_path
@@ -449,19 +562,30 @@ class SpectraMappingTransform:
 
         total_spectra = 0
         with MzWriter(output_path) as writer:
+            formats: set[str | None] = set()
             for mzml_path in mzml_paths:
                 run_name = self._mzml_run_name(mzml_path)
-                total_spectra += self._write_mzml_spectra(mzml_path, run_name, writer, ms_levels)
+                total_spectra += self._write_mzml_spectra(mzml_path, run_name, writer, ms_levels, formats)
+            if len(formats) == 1 and None not in formats:
+                writer.set_scan_format(formats.pop())
+            self._declare_mz_contents(writer, ms_levels)
 
         logger.info("Wrote %d spectra from %d mzML files to %s", total_spectra, len(mzml_paths), output_path)
         return output_path
 
     def _discover_mzml_files(self) -> list[Path]:
-        """List all mzML files (including ``.gz``) in the configured directory."""
+        """List mzML files (including ``.gz``), rejecting names that resolve to the same run."""
         found: set[Path] = set()
-        for ext in self.MZML_EXTENSIONS:
+        for ext in MZML_EXTENSIONS:
             found.update(self._mzml_dir.glob(f"*{ext}"))
-        return sorted(found)
+        paths = sorted(found)
+        by_run: dict[str, list[Path]] = {}
+        for path in paths:
+            by_run.setdefault(self._mzml_run_name(path), []).append(path)
+        conflicts = [f"{run}: {', '.join(map(str, files))}" for run, files in by_run.items() if len(files) > 1]
+        if conflicts:
+            raise ValueError("Multiple mzML files have the same run name: " + "; ".join(conflicts))
+        return paths
 
     @staticmethod
     def _mzml_run_name(mzml_path: Path) -> str:
@@ -472,10 +596,10 @@ class SpectraMappingTransform:
                 return name[: -len(ext)]
         return mzml_path.stem
 
-    def _write_mzml_spectra(self, mzml_path, run_name, writer, ms_levels) -> int:
-        """Load one mzML and write its spectra (optionally filtered by MS level).
+    def _write_mzml_spectra(self, mzml_path, run_name, writer, ms_levels, formats: set | None = None) -> int:
+        """Stream one mzML and write its spectra (optionally filtered by MS level).
 
-        Returns the number of spectra written.
+        Returns the number of spectra written; *formats* collects their scan formats.
         """
         try:
             import pyopenms as oms
@@ -483,25 +607,31 @@ class SpectraMappingTransform:
             raise ImportError("pyopenms is required for mzML parsing. Install it with: pip install pyopenms")
 
         logger.info("Processing mzML: %s", mzml_path)
-        exp = oms.MSExperiment()
-        oms.MzMLFile().load(str(mzml_path), exp)
 
-        written = 0
-        records: list[dict] = []
-        for i in range(exp.getNrSpectra()):
-            spectrum = exp.getSpectrum(i)
-            ms_level = spectrum.getMSLevel()
-            if ms_levels is not None and ms_level not in ms_levels:
-                continue
-            records.append(self._build_mz_record(spectrum, run_name, i, oms))
-            if len(records) >= 10000:
-                writer.write_batch(records)
-                written += len(records)
-                records = []
-        if records:
-            writer.write_batch(records)
-            written += len(records)
-        return written
+        # Stream spectra rather than loading the whole experiment, so memory stays
+        # bounded by one peak-limited batch instead of growing with the file.
+        def build_record(spectrum, index):
+            if ms_levels is not None and spectrum.getMSLevel() not in ms_levels:
+                return None
+            if formats is not None:
+                formats.add(scan_format_from_native_id(spectrum.getNativeID()))
+            return self._build_mz_record(spectrum, run_name, index, oms)
+
+        consumer = _MzRecordWriter(writer, build_record)
+        oms.MzMLFile().transform(str(mzml_path), consumer)
+        consumer.flush()
+        if consumer.acquisition_start:
+            self._acquisition_starts[run_name] = consumer.acquisition_start
+        return consumer.written
+
+    def _declare_mz_contents(self, writer, ms_levels) -> None:
+        """Say in the footer what the view holds and when its runs were acquired."""
+        writer.add_footer_metadata(
+            {
+                b"spectrum_content": b"all_spectra" if ms_levels is None else b"selected_ms_levels",
+                b"acquisition_start": json.dumps(self._acquisition_starts, sort_keys=True).encode(),
+            }
+        )
 
     @staticmethod
     def _build_mz_record(spectrum, run_name, index, oms) -> dict:
@@ -513,8 +643,6 @@ class SpectraMappingTransform:
         mz_array, intensity_array = spectrum.get_peaks()
         native_id = spectrum.getNativeID()
         scan_id = f"{run_name}:{native_id}" if native_id else f"{run_name}:index={index}"
-        scan_match = re.search(r"scan=(\d+)", native_id) if native_id else None
-        scan_num = int(scan_match.group(1)) if scan_match else None
 
         ms_level = spectrum.getMSLevel()
         precursors = None
@@ -526,17 +654,9 @@ class SpectraMappingTransform:
                         "selected_ion_mz": float(precursor.getMZ()),
                         "selected_ion_charge": (int(precursor.getCharge()) if precursor.getCharge() > 0 else None),
                         "selected_ion_intensity": (float(precursor.getIntensity()) if precursor.getIntensity() > 0 else None),
-                        "isolation_window_target": float(precursor.getMZ()),
-                        "isolation_window_lower": (
-                            float(precursor.getIsolationWindowLowerOffset())
-                            if precursor.getIsolationWindowLowerOffset() > 0
-                            else None
-                        ),
-                        "isolation_window_upper": (
-                            float(precursor.getIsolationWindowUpperOffset())
-                            if precursor.getIsolationWindowUpperOffset() > 0
-                            else None
-                        ),
+                        "isolation_window_target": _isolation_target(precursor),
+                        "isolation_window_lower": float(precursor.getIsolationWindowLowerOffset()),
+                        "isolation_window_upper": float(precursor.getIsolationWindowUpperOffset()),
                         "spectrum_ref": None,
                     }
                 )
@@ -544,21 +664,21 @@ class SpectraMappingTransform:
         return {
             "id": scan_id,
             "run_file_name": run_name,
-            "scan": scan_num,
+            "scan": scan_from_native_id(native_id) or None,
             "ms_level": ms_level,
             "centroid": spectrum.getType() == oms.SpectrumSettings.SpectrumType.CENTROID,
             "scan_start_time": float(spectrum.getRT() / 60.0),  # Convert seconds to minutes
-            "inverse_ion_mobility": None,
-            "ion_injection_time": (
-                float(spectrum.getInstrumentSettings().getMetaValue("ion injection time"))
-                if spectrum.getInstrumentSettings().metaValueExists("ion injection time")
-                else 0.0
-            ),
-            "total_ion_current": (float(sum(intensity_array)) if len(intensity_array) > 0 else 0.0),
+            # timsTOF PASEF MS2 carries its precursor's 1/K0; frames and DIA windows have none.
+            "inverse_ion_mobility": _drift_value(spectrum, oms.DriftTimeUnit.VSSC),
+            "drift_time": _drift_value(spectrum, oms.DriftTimeUnit.MILLISECOND),
+            "compensation_voltage": _drift_value(spectrum, oms.DriftTimeUnit.FAIMS_COMPENSATION_VOLTAGE),
+            "ion_injection_time": _ion_injection_time(spectrum),
+            "total_ion_current": _total_ion_current(spectrum, intensity_array),
             "precursors": precursors,
-            "mz": mz_array.tolist(),
-            "intensity": intensity_array.tolist(),
-            "cv_params": None,
+            "mz": mz_array,
+            "intensity": intensity_array,
+            **_peak_ion_mobility(spectrum, oms),
+            "cv_params": _spectrum_cv_params(spectrum) or None,
         }
 
     def close(self):

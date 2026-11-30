@@ -25,13 +25,13 @@ This is a two-component scheme without patch numbers. The version applies to the
 
 ## Version in Files
 
-All serialized QPX views (PSM, Feature, PG, MZ, and the other Parquet and AnnData files) include a `qpx_version` field in their file-level metadata identifying which version of the QPX specification generated the file. In Parquet files it is a key-value pair in the file footer; in AnnData (`.h5ad`) and MuData (`.h5mu`) files it is stored under `uns`. Peptide- and protein-level summaries are derived [API views](views.md) computed on demand from these files, not standalone serialized files.
+All serialized QPX views (PSM, Feature, PG, MZ, and the other Parquet and AnnData files) include a `qpx_version` field in their file-level metadata identifying which version of the QPX specification generated the file. In Parquet files it is a key-value pair in the file footer; in AnnData (`.h5ad`) and MuData (`.h5mu`) files it is stored under `uns`. Files written by the qpx 1.0.x releases carry the package version instead, such as `1.0.2`; readers compare the first two components only, so such a file is specification 1.0. Peptide- and protein-level summaries are derived [API views](views.md) computed on demand from these files, not standalone serialized files.
 
 ```python
 import pyarrow.parquet as pq
 
 # Writing a file with version metadata
-metadata = {"qpx_version": "1.1"}
+metadata = {"qpx_version": "1.3"}
 ```
 
 !!! tip "Reading the version from a file"
@@ -46,12 +46,66 @@ metadata = {"qpx_version": "1.1"}
 
 ## Current Version
 
-The current QPX specification version is **1.1**.
+The current QPX specification version is **1.3**.
+
+qpx 1.4.0 is the first package release to write specification 1.3; qpx 1.2.0 and 1.3.0 write specification 1.2.
 
 This version defines all core serialized views (PSM, Feature, PG, MZ), the derived [API views](views.md) (Peptide, Protein) computed on demand from them, expression views (Absolute, Differential), and metadata views (SDRF, Project).
 
 ### Changelog
 
+- **1.3** (backward-incompatible for identities):
+    - **Canonical peptidoform.** Every producer writes the
+      [canonical form](peptidoform.md#canonical-form): fixed modifications and
+      labels inline, `UNIMOD:n` accessions in upper case, and signed
+      four-decimal mass shifts instead of `CHEMMOD:`. `calculated_mz` is the
+      theoretical m/z of that peptidoform. `feature_id` and `psm_id` hash the
+      peptidoform, so they change wherever a 1.2 producer left fixed
+      modifications out (MaxQuant) or spelled a modification differently.
+      A mass shift of unknown position is written `[+129.0804]?PEPTIDE`.
+      Re-convert from the source files.
+    - **Missing values.** An `intensities` entry may have a null `intensity`:
+      the feature was identified in that label but not quantified
+      ([Intensities](intensities.md#missing-values)). `psm.observed_mz` is
+      nullable. `feature.unique` has one definition: a peptide of a one-protein
+      group that maps to no other group.
+    - **Scan values.** A `scan` value that is not an acquisition scan number
+      must be declared with [`scan_format`](scan.md#the-scan_format-metadata-field).
+    - **Cross-links.** `xl_type` adds `noncovalent`, whose `donor_position` is
+      null. `donor_position` and `acceptor_position` are the sites on the alpha
+      peptide and its partner.
+    - **Search results.** `psm.pass_threshold` is an optional boolean.
+    - **MS1 labels.** SILAC, dimethyl and mTRAQ multiplets have a normative
+      encoding ([MS1 labels](intensities.md#ms1-labels-silac-dimethyl-mtraq)):
+      one feature row per multiplet, with the lightest partner's peptidoform
+      and one `intensities` entry per channel label, the optional
+      `feature.identified_labels` and `psm.label`, labelled PSM peptidoforms,
+      and `ratio_<num>_<den>` ratios on the numerator label.
+    - **Value ranges.** The YAML schemas declare `minimum` and `maximum` for
+      q-values and posterior error probabilities (0 to 1), sequence coverage
+      (0 to 100) and primary intensities (at least 0); NaN and infinite values
+      are outside every range.
+    - **Identity composites.** One identity composite value names one row
+      identity, also for producer-supplied ids.
+    - **Row identity.** The PSM composite is `[run_file_name, scan, peptidoform,
+      charge]`, the order agreed in #229, so every derived `psm_id` changes and
+      equals the id OpenMS writes for the same row. The hash is specified with
+      test vectors, and footers state `identity_hash_version` and `identity_source`
+      ([Row Identity](identity.md)). `dataset.analysis_id` is new.
+    - **Struct lists.** Selected converters store `additional_scores` and
+      `cv_params` as fixed structs. The footer key `qpx.struct_lists` declares
+      their layouts, which QPX uses to restore the logical lists
+      ([Struct lists](serialization.md#struct-lists)).
+- **1.2** (backward-compatible): adds the [site](site.md) and
+  [proteoform](proteoform.md) views, the optional `modification_candidates` column
+  of the PSM and Feature views ([Modifications](modifications.md)) and the optional
+  `sequence_edits` column of the pepmap view ([Sequence Edits](sequence-edits.md)).
+  Run, MZ and PSM files may leave out the columns the specification does not
+  require, and `mz.ion_injection_time` may be null. Nothing is removed or retyped,
+  so 1.1 files are valid 1.2 files.
+- **1.1.6** (on-disk spec version stays `1.1`, backward-incompatible for `mz`):
+  `mz.scan` changes from `int32` to `list<int32>`, like `psm.scan` and
+  `feature.scan`. Re-convert mz files.
 - **1.1.2** (on-disk spec version stays `1.1`): two related fixes to identity
   handling.
     - **PG identity now keys on full group membership** (backward-incompatible for
@@ -69,11 +123,15 @@ This version defines all core serialized views (PSM, Feature, PG, MZ), the deriv
       source data as-produced and log a warning on a duplicate identity id rather
       than crashing (a duplicate usually signals a converter identity bug worth
       investigating). A **NULL primary key remains a fatal error**, and
-      `qpxc validate --strict` (the audit/CI path) still reports a duplicate
-      primary key as an **error**.
+      `qpxc validate` (the audit/CI path, which always validates strictly) and
+      `Dataset.validate(strict=True)` still report a duplicate primary key as an
+      **error**; `Dataset.validate()` reports it as a warning.
     - **No in-place migration.** These changes affect derived `pg_id` values and
       identity handling; regenerate qpx files by **re-converting from the original
       source files** — there is no on-disk migration.
+    - This release changed `pg_id` under the same `qpx_version`, which only the
+      footer's `identity_composite` reveals. Later changes to the derivation move
+      the specification version ([Row Identity](identity.md#changes-to-the-derivation)).
 - **1.1** (backward-incompatible, pre-2.0 stabilisation): the PG view now keys on
   `grouped_runs` (`list<string>`) instead of the scalar `run_file_name`. A
   protein-group quantity applies to the set of raw files (fractions) aggregated
@@ -95,6 +153,12 @@ This version defines all core serialized views (PSM, Feature, PG, MZ), the deriv
   `[sequence, charge, run_file_name, scan]` to `[peptidoform, charge,
   run_file_name, scan]`. Converters may declare a different producer-specific
   Feature composite. Regenerate Feature, PSM, and PG files under >= 1.1.
+- **1.1** (values and files): QPX 1.1.0 also changed these, without a changelog
+  entry at the time. `run.samples[].label` and `intensities[].label` are the
+  canonical names of the [vocabulary](intensities.md#label-vocabulary). The MuData
+  `obs` index of isobaric and plexDIA data is `observation_id` (run and channel),
+  where it was `run_file_name`, and `.h5mu` files state `qpx_version` and
+  `writer_version` in `uns`, which 1.0 files lack.
 - **1.1** (OpenMS bridge): OpenMS and QPX share the *fraction_group* concept — a
   group of fraction raw files that together quantify one protein, which is exactly
   what `grouped_runs` encodes. Rather than change OpenMS's Arrow schema, the QPX
@@ -104,23 +168,47 @@ This version defines all core serialized views (PSM, Feature, PG, MZ), the deriv
   shared cv term. No OpenMS schema change is required.
 - **1.0**: initial specification.
 
+## Migrating Without Re-converting
+
+Re-converting from the source files is the better route: it also picks up converter fixes. Where only QPX files survive, `qpxc migrate --dataset OLD --output-folder NEW` rewrites the dataset under the current specification, by these rules:
+
+- **`pg` from 1.0.** Wrap `run_file_name` in a one-element `grouped_runs`, flatten `intensities` to one row per label with `label` and `intensity`, and derive `pg_id` from `pg_accessions, grouped_runs, label`. This reproduced all `pg_id` values of a re-converted file.
+- **`feature_id` and `psm_id`.** Hash the persisted values in canonical peptidoform spelling, using the producer's [identity composite](identity.md#composites). DIA-NN uses the current `peptidoform, charge, run_file_name, is_decoy, is_library_decoy` composite even when an old footer declares only the first three fields; the old `^` prefix is removed from the peptidoform and recovered as `is_library_decoy`, separately from `is_decoy`. Other producers keep their declared feature composite. PSM ids are derived again except for files whose `creator` is `mzidentml`, whose ids cannot be reproduced from the stored columns.
+- **Links between views.** `psm.feature_id` and `fragment.feature_id` take the new `feature_id` of their feature, `site.pg_id` and `proteoform.pg_id` the new `pg_id`, and their `best_psm_id` the new `psm_id`. `xic.feature_ids` and `xic.feature_scores[].feature_id` take the new `feature_id` too. This matters most for a relayouted dataset, whose ids 1, 2, 3, … are derived again.
+- **Labels in 1.0.2 files.** DIA-NN wrote `raw` and CDAP wrote `precursor_area` as label-free feature labels. These were non-conformant output, not an older vocabulary: rewrite both to `LFQ`.
+- **m/z sentinels.** `observed_mz` and `calculated_mz` of `0.0` meant not reported and become null.
+- **`mz.scan`.** Wrap an `int32` in a one-element list.
+- **Accessions.** Before the ids are derived, UniProt headers in the accession columns of `qpxc transform normalize-accessions` and in `feature.pg_positions` become the bare accessions a conversion writes: `sp|P12345|NAME_HUMAN` becomes `P12345`, `REV__sp|Q00402|NUM1_YEAST` becomes `REV__Q00402`, and an id whose decoy marker is a suffix stays whole. A null `pg.pg_names` takes the entry names of the headers.
+- **Modifications and sequence.** A modification without an accession gets the UNIMOD accession of its name and residue; one named by its accession gets the UNIMOD title. `sequence` is the peptidoform without its modifications. quantms 1.0.2 TMT features spelled modification names into it, and their `missed_cleavages`, counted on that spelling, become null. The mzTab dot before N-terminal tags, `.[Acetyl]PEPTIDE`, becomes `[UNIMOD:1]-PEPTIDE`. Writer 1.2.1.dev5 wrote an empty accession as `''`, which becomes null before the lookup, and the `scores` of a position as one struct, which becomes a one-element list, or null when its `score_name` is empty.
+- **Repeated ids.** Of the rows that repeat a `feature_id` or `psm_id`, the first in the file is kept; of repeated features whose group is in the pg view, the first whose `pg_global_qvalue` equals the `global_qvalue` of that group. quantms 1.0.2 joined a feature to every q-value of its first protein. The log states how many rows were dropped.
+- **A label listed twice.** A feature whose `intensities` list a label more than once holds several channels in one row; it is dropped, and a `psm.feature_id` that named it becomes null.
+- **DIA-NN features.** The `additional_intensities` named `maxlfq` and `precursor_normalised` become `pg_maxlfq` and `normalize_intensity`. Before specification 1.3, `observed_mz` held the theoretical `Precursor.Mz` and `mass_error_ppm` a rounding step; both become null. DIA-NN reports 0 for data without ion mobility: an `ion_mobility`, `ion_mobility_start` or `ion_mobility_stop` of 0 becomes null, and a `cv_params` entry `iim`, `predicted_im` or `predicted_iim` of 0 is dropped. The entry `precursor_quantification_score` repeated the score `diann_quantity_quality` as a single-precision string; it is dropped where it equals the score. QPX 1.0.2 kept `Q.Value` as the score `qvalue`; it moves to a null `precursor_qvalue`, and the ontology row of `precursor_qvalue` takes the source column of the score's row.
+- **DIA-NN pg.** The score `pg_qvalue`, `qvalue` in QPX 1.0.2, repeated the `pg_qvalue` column; it is dropped where it equals the column. Dropped from every row, the score `qvalue` leaves the source column of its ontology row to the row of `pg_qvalue`.
+- **quantms pg.** The quantms converter of QPX 1.0 wrote the mzTab `protein_coverage`, a fraction of 1, as `sequence_coverage`, and 0 in every row of files whose mzTab gave none. In a pg file whose `creator` is `quantms`, written before specification 1.3, `sequence_coverage` becomes a percentage and 0 becomes null.
+- **`feature.irt`.** DIA-NN `iRT` and Spectronaut `EG.iRTEmpirical` were kept as the `cv_params` entries `irt` and `empirical_irt`. Their value fills a null `irt`, and the entries are dropped, as in a conversion.
+- **`psm.compensation_voltage`.** FragPipe's `Compensation Voltage` was kept as the psm `cv_params` entry `compensation_voltage`. Its value fills a null `compensation_voltage`, and the entry is dropped, as in a conversion.
+- **MSNet psm.** Files without a footer in the layout `scripts/convert_msnet.py` reads, with an `int32` `scan`, a `cv_params` struct and a `global_qvalue` on every row, take the columns it writes: `precursor_charge`, `exp_mass_to_charge`, `cal_mass_to_charge`, `retention_time` and `reference_file_name` become `charge`, `observed_mz`, `calculated_mz`, `rt` and `run_file_name`; `mass_error_ppm` is computed from the two m/z values at single precision, as the script does; `global_qvalue` becomes the first additional score; the `cv_params` struct becomes a list of its non-null fields, `scan` a one-element list and a modification position an integer. In every MSNet psm, `consensus_support` becomes the additional score `consensus_support`, a null `is_decoy` becomes `false`, since MSNet holds targets only, and a `cv_params` entry without a value is dropped.
+- **Run names.** Old converters spelled some run names of psm files apart from run.parquet: with the `_consensus_fdr_filter.idXML` suffix of a quantms idXML, without the `_CID` or `_HCD` suffix of a dataset split by dissociation method, or without a `%`. When each such name of a psm file matches one run that the file does not name already, the names take the spelling of run.parquet; otherwise they are kept, and the log states how many are not in run.parquet.
+- **Columns outside the schema.** sample and run keep theirs, such as SDRF characteristics, as strings. Other columns are dropped with a warning.
+
+A migration cannot recover source values the old file left out, such as fixed modifications missing from a MaxQuant peptidoform. Older Spectronaut files keep the scores that repeat a column, `qvalue` and `pg_qvalue` on feature and `pg_qvalue` and `pg_qvalue_runwise` on pg; re-convert to drop them. `.h5ad` and `.h5mu` files are not migrated; rebuild them from the migrated views. On a DIA-NN dataset written by QPX 1.0.2, every `feature_id` and `pg_id` of the migrated files equals those of a new conversion of the same report. A FragPipe pg file whose `combined_protein.tsv` had no FDR or q-value column holds `1 − Protein Probability` as `pg_qvalue`, and an mzIdentML psm file can hold the PSM-level p-value (MS:1002352) as `posterior_error_probability`; a migration keeps them, so re-convert. A migration gives the ontology rows of the columns and built-in scores QPX defines the term a new conversion writes, also a row that had no accession, such as an old Proteome Discoverer `psm.qvalue` or a DIA-NN or Spectronaut `pg_global_qvalue` row, and a column without a row gets one. The row of the FragPipe `pg_qvalue` above, whose source column is `Protein Probability`, has no accession. An openms-consensus feature file holds the m/z of the consensus feature as `observed_mz`, also where it is theoretical; a migration keeps it, so re-convert.
+
 ## Software Provider
 
-In addition to the specification version, every QPX file records the software that generated the data. This is stored in the `software_provider` metadata field in the Parquet file footer. The value identifies the tool name and version that produced the file:
+In addition to the specification version, every QPX file records the software behind it in two footer fields: `software_provider` names the software that wrote the file (`qpx` for the qpx writers, which also stamp their package version as `writer_version`), and `creator` names the tool whose output the data was converted from (`maxquant`, `diann`, `quantms`, ...):
 
 ```json
 {
-  "software_provider": {
-    "name": "quantms",
-    "version": "1.3.0"
-  }
+  "software_provider": "qpx",
+  "writer_version": "1.4.0",
+  "creator": "diann"
 }
 ```
 
 !!! info "Why track the software provider?"
     Tracking the generating software enables reproducibility and debugging. If a downstream analysis produces unexpected results, the software provider metadata allows users to determine which tool version created the input data and whether known issues apply.
 
-The `software_provider` field is a free-text string in the Parquet metadata. The JSON structure shown above is the recommended format, but tools may also use a flat string such as `"QuantMS 1.3.0"`.
+Both fields are free-text strings in the Parquet metadata.
 
 ## Version Compatibility Matrix
 
@@ -130,7 +218,11 @@ The `software_provider` field is a free-text string in the Parquet metadata. The
 | 1.1 | 1.1 | Yes | Exact match |
 | 1.1 | 1.0 | No\* | 1.0 core files lack the mandatory identity-ID columns, and 1.0 PG uses scalar `run_file_name`; re-convert the dataset. |
 | 1.0 | 1.1 | No | 1.1 adds mandatory identity-ID columns and replaces PG `run_file_name` with `grouped_runs`; a strict 1.0 reader cannot read it. |
-| 2.0 | 1.0/1.1 | Maybe | Major version change; check migration guide |
+| 1.3 | 1.2 | Yes\* | Existing 1.2 columns remain readable; 1.3 adds optional fields and views and changes identity and value conventions. Do not merge 1.2 and 1.3 files of one dataset |
+| 1.2 | 1.3 | Partly | New optional fields may be ignored, but struct-list files require a reader that understands `qpx.struct_lists`; identity and value conventions also differ |
+| 1.2 | 1.1 | Yes | 1.2 only adds views and optional columns |
+| 1.1 | 1.2 | Partly | A 1.1 reader ignores the new views and optional columns, but 1.1 validation reports run, MZ and PSM files that leave out columns 1.1 requires. |
+| 2.0 | 1.0–1.3 | Maybe | Major version change; check migration guide |
 | 1.x | 2.0 | No | Reader cannot handle a newer major version |
 
 \* The 1.x line carries backward-incompatible changes during pre-2.0 stabilisation (see the Rules above), so even within `1.x` a reader must check `qpx_version` and the changelog — it is not safe to assume minor updates are compatible.

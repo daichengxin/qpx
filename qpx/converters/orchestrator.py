@@ -1,6 +1,6 @@
 """BaseOrchestrator — shared ontology, provenance, and dataset writing for converters.
 
-Orchestrators (MaxQuantConverter, OpenMSConverter, etc.) compose adapters and
+Orchestrators (MaxQuantConverter, DiaNNConverter, etc.) compose adapters and
 write ontology.parquet, provenance.parquet, and dataset.parquet. This base class
 consolidates the common writing logic.
 """
@@ -8,6 +8,7 @@ consolidates the common writing logic.
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -40,12 +41,39 @@ def build_dataset_record(
         "pubmed_id": None,
         "software_name": software_name,
         "software_version": software_version,
+        "analysis_id": str(uuid.uuid4()),
         "creation_date": datetime.now().isoformat(),
         "file_checksums": None,
         "file_row_counts": None,
         "file_sizes_bytes": None,
         "total_structures": None,
         "packaged_at": None,
+    }
+
+
+def build_provenance_step(
+    *,
+    step_category: str,
+    step_name: str,
+    tool_name: str,
+    tool_version: str | None = None,
+    tool_uri: str | None = None,
+    parameters: list[dict] | None = None,
+    config: str | None = None,
+    output_views: list[str] | None = None,
+    step_order: int = 0,
+) -> dict:
+    """Build a provenance.parquet record with consistent field structure (``tool_version`` '' becomes None)."""
+    return {
+        "step_order": step_order,
+        "step_category": step_category,
+        "step_name": step_name,
+        "tool_name": tool_name,
+        "tool_version": tool_version or None,
+        "tool_uri": tool_uri,
+        "parameters": parameters,
+        "config": config,
+        "output_views": list(output_views) if output_views is not None else None,
     }
 
 
@@ -56,25 +84,23 @@ class BaseOrchestrator:
     Parquet files. Subclasses implement tool-specific conversion logic.
     """
 
-    # Default compression; subclasses may override via __init__.
-    _compression: str = "zstd"
-
     def _write_ontology(
         self,
         output_folder: Path,
         prefix: str,
         ontology_entries: list[dict],
     ) -> Path | None:
-        """Write combined ontology.parquet. Returns path if written, else None."""
-        if not ontology_entries:
-            return None
-        from qpx.converters.ontology_util import dedupe_ontology_entries
+        """Write ontology.parquet for the views already written. Returns path if written, else None."""
+        from qpx.converters.ontology_util import dedupe_ontology_entries, reconcile_ontology_entries
         from qpx.writers.ontology import OntologyWriter
 
-        entries = dedupe_ontology_entries(ontology_entries)
-        dropped = len(ontology_entries) - len(entries)
+        deduped = dedupe_ontology_entries(ontology_entries)
+        dropped = len(ontology_entries) - len(deduped)
+        entries = reconcile_ontology_entries(deduped, output_folder, prefix)
+        if not entries:
+            return None
         onto_path = output_folder / f"{prefix}.ontology.parquet"
-        with OntologyWriter(onto_path, creator="qpx", compression=self._compression) as writer:
+        with OntologyWriter(onto_path, creator="qpx") as writer:
             writer.write_batch(entries)
         if dropped:
             logger.info("Collapsed %d duplicate (field_name, view) ontology entries", dropped)
@@ -93,7 +119,7 @@ class BaseOrchestrator:
         from qpx.writers.provenance import ProvenanceWriter
 
         prov_path = output_folder / f"{prefix}.provenance.parquet"
-        with ProvenanceWriter(prov_path, creator="qpx", compression=self._compression) as writer:
+        with ProvenanceWriter(prov_path, creator="qpx") as writer:
             writer.write_batch(records)
         logger.info("Wrote %d provenance steps to %s", len(records), prov_path)
         return prov_path
@@ -118,7 +144,7 @@ class BaseOrchestrator:
             provenance_records=provenance_records,
         )
         ds_path = output_folder / f"{prefix}.dataset.parquet"
-        with DatasetWriter(ds_path, creator="qpx", compression=self._compression) as writer:
+        with DatasetWriter(ds_path, creator="qpx") as writer:
             writer.write_batch([record])
         logger.info("Wrote dataset metadata to %s", ds_path)
         return ds_path

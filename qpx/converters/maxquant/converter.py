@@ -7,21 +7,33 @@ from qpx._version import __version__
 from qpx.converters.mappings import get_tool_meta
 from qpx.converters.maxquant.feature_adapter import MaxQuantFeatureAdapter
 from qpx.converters.maxquant.pg_adapter import MaxQuantPgAdapter
+from qpx.converters.maxquant.protein_fields import write_protein_view
 from qpx.converters.maxquant.psm_adapter import MaxQuantPsmAdapter
 from qpx.converters.orchestrator import BaseOrchestrator
-from qpx.core.constants import FEATURE, ONTOLOGY, PG, PSM, RUN, SAMPLE
+from qpx.converters.sdrf import convert_sdrf_views
+from qpx.core.constants import FEATURE, ONTOLOGY, PEPMAP, PG, PSM, RUN, SAMPLE
 from qpx.core.scores import field_ontology_entries, score_ontology_entries
+from qpx.core.sdrf import SDRFHandler
+from qpx.writers import SiteWriter
 
 logger = logging.getLogger(__name__)
+
+# Rows per batch read from each MaxQuant table.
+_BATCH_SIZE = 100_000
+
+
+def _views_with_input(msms_file, evidence_file, protein_groups_file) -> list[str]:
+    """The views whose MaxQuant input file was given."""
+    inputs = ((PSM, msms_file), (FEATURE, evidence_file), (PG, protein_groups_file))
+    return [view for view, path in inputs if path]
 
 
 class MaxQuantConverter(BaseOrchestrator):
     """Orchestrate full MaxQuant conversion to QPX format."""
 
-    def __init__(self, max_memory=None, max_cpus=None, compression: str = "zstd"):
-        self._memory = max_memory or "16GB"
-        self._cpus = max_cpus or 4
-        self._compression = compression
+    def __init__(self, max_memory=None, max_cpus=None):
+        self._memory = max_memory
+        self._cpus = max_cpus
         self._resolved_mappings_by_view: dict[str, dict] = {}
 
     def convert(
@@ -33,122 +45,68 @@ class MaxQuantConverter(BaseOrchestrator):
         sdrf_file=None,
         output_prefix=None,
         structures=None,
-        protein_file=None,
-        batch_size=100_000,
-        n_workers=None,
         spectral_data=False,
-        standardized_intensities=False,
         project_accession=None,
-        fixed_mod_only: bool = False,
+        sites_files=(),
     ):
         output_folder = Path(output_folder)
         output_folder.mkdir(parents=True, exist_ok=True)
         prefix = output_prefix or "maxquant"
 
         if structures is None:
-            structures = []
-            if msms_file:
-                structures.append(PSM)
-            if evidence_file:
-                structures.append(FEATURE)
-            if protein_groups_file:
-                structures.append(PG)
+            structures = _views_with_input(msms_file, evidence_file, protein_groups_file)
 
         ontology_entries: list[dict] = []
-
-        # Convert SDRF for sample/run metadata (if SDRF has required columns)
         if sdrf_file:
-            try:
-                from qpx.converters.sdrf import SdrfConverter
+            self._convert_sdrf(sdrf_file, output_folder, prefix, ontology_entries)
 
-                with SdrfConverter() as sdrf_conv:
-                    sdrf_conv.convert(
-                        sdrf_path=str(sdrf_file),
-                        sample_output=str(output_folder / f"{prefix}.sample.parquet"),
-                        run_output=str(output_folder / f"{prefix}.run.parquet"),
-                    )
-                    ontology_entries.extend(sdrf_conv.run_ontology_entries())
-                logger.info("SDRF conversion complete")
-            except Exception as exc:
-                logger.warning("SDRF conversion skipped (incomplete SDRF?): %s", exc)
-                # Clean up any corrupt partial files left by the failed write
-                for suffix in (".sample.parquet", ".run.parquet"):
-                    corrupt = output_folder / f"{prefix}{suffix}"
-                    if corrupt.exists():
-                        corrupt.unlink()
-                        logger.debug("Removed corrupt %s", corrupt)
-
-        duckdb_threads = n_workers if n_workers else self._cpus
-
-        if PSM in structures and msms_file:
-            with MaxQuantPsmAdapter(
-                duckdb_memory=self._memory,
-                duckdb_threads=duckdb_threads,
-                compression=self._compression,
-            ) as adapter:
-                adapter.convert(
-                    msms_path=str(msms_file),
-                    output_path=str(output_folder / f"{prefix}.psm.parquet"),
-                    chunksize=batch_size,
-                    spectral_data=spectral_data,
-                )
-                ontology_entries.extend(score_ontology_entries(adapter.get_discovered_scores(), view=PSM))
-                self._resolved_mappings_by_view[PSM] = adapter.get_resolved_columns()
-            logger.info("MaxQuant PSM conversion complete")
-
+        # Features go first: each PSM links to its feature through msms.txt "Evidence ID".
+        evidence_feature_ids = None
         if FEATURE in structures and evidence_file:
-            with MaxQuantFeatureAdapter(
-                duckdb_memory=self._memory,
-                duckdb_threads=duckdb_threads,
-                compression=self._compression,
-            ) as adapter:
-                adapter.convert(
-                    evidence_path=str(evidence_file),
-                    output_path=str(output_folder / f"{prefix}.feature.parquet"),
-                    sdrf_path=str(sdrf_file) if sdrf_file else None,
-                    protein_groups_path=(str(protein_groups_file) if protein_groups_file else None),
-                    chunksize=batch_size,
-                    fixed_mod_only=fixed_mod_only,
-                )
-                ontology_entries.extend(score_ontology_entries(adapter.get_discovered_scores(), view=FEATURE))
-                self._resolved_mappings_by_view[FEATURE] = adapter.get_resolved_columns()
+            evidence_feature_ids, wrote_pepmap = self._convert_features(
+                evidence_file,
+                protein_groups_file,
+                sdrf_file,
+                output_folder / f"{prefix}.feature.parquet",
+                ontology_entries,
+                link_evidence=PSM in structures and bool(msms_file),
+            )
+            if wrote_pepmap:
+                structures = [*structures, PEPMAP]
             logger.info("MaxQuant feature conversion complete")
 
+        if PSM in structures and msms_file:
+            self._convert_psms(
+                msms_file,
+                sdrf_file,
+                output_folder / f"{prefix}.psm.parquet",
+                spectral_data,
+                ontology_entries,
+                evidence_feature_ids,
+            )
+            logger.info("MaxQuant PSM conversion complete")
+
         if PG in structures and protein_groups_file:
-            with MaxQuantPgAdapter(
-                duckdb_memory=self._memory,
-                duckdb_threads=duckdb_threads,
-                compression=self._compression,
-            ) as adapter:
-                adapter.convert(
-                    protein_groups_path=str(protein_groups_file),
-                    output_path=str(output_folder / f"{prefix}.pg.parquet"),
-                    sdrf_path=str(sdrf_file) if sdrf_file else None,
-                    evidence_path=str(evidence_file) if evidence_file else None,
-                    chunksize=batch_size,
-                )
-                ontology_entries.extend(score_ontology_entries(adapter.get_discovered_scores(), view=PG))
-                self._resolved_mappings_by_view[PG] = adapter.get_resolved_columns()
+            self._convert_pg(
+                protein_groups_file, evidence_file, sdrf_file, output_folder / f"{prefix}.pg.parquet", ontology_entries
+            )
             logger.info("MaxQuant PG conversion complete")
 
-        for view_name, mappings in self._resolved_mappings_by_view.items():
-            ontology_entries.extend(
-                field_ontology_entries(
-                    view=view_name,
-                    resolved_mappings=mappings,
-                    tool_name=get_tool_meta("maxquant")["tool_name"],
-                )
-            )
+        if sites_files:
+            self._convert_sites(sites_files, evidence_file, sdrf_file, output_folder / f"{prefix}.site.parquet")
+            structures = [*structures, "site"]
 
-        self._write_ontology(output_folder, prefix, ontology_entries)
-        self._write_provenance(output_folder, prefix, structures)
-        self._write_dataset(
-            output_folder,
-            prefix,
-            project_accession,
-            software_name="MaxQuant",
-            software_version=None,
-        )
+        self._write_conversion_metadata(output_folder, prefix, structures, project_accession, ontology_entries)
+
+    @staticmethod
+    def _convert_sdrf(sdrf_file, output_folder: Path, prefix: str, ontology_entries: list[dict]) -> None:
+        """Write sample/run metadata (if the SDRF has the required columns).
+
+        The channel design is resolved first, so an unsupported SDRF fails before any view is written.
+        """
+        SDRFHandler(str(sdrf_file)).get_experiment_type_from_sdrf()
+        if convert_sdrf_views(str(sdrf_file), output_folder, prefix, ontology_entries):
+            logger.info("SDRF conversion complete")
 
     def _write_provenance(self, output_folder: Path, prefix: str, structures: list[str]) -> None:
         """Write provenance.parquet with MaxQuant + QPX conversion steps."""
@@ -160,7 +118,8 @@ class MaxQuantConverter(BaseOrchestrator):
                 "tool_name": "MaxQuant",
                 "tool_version": None,
                 "tool_uri": None,
-                "parameters": None,
+                # The primary intensities: `Reporter intensity` and `Intensity`, not their corrected or LFQ forms.
+                "parameters": [{"key": "isotope_corrected", "value": "false"}, {"key": "normalization", "value": "none"}],
                 "config": None,
                 "output_views": structures,
             },
@@ -177,3 +136,85 @@ class MaxQuantConverter(BaseOrchestrator):
             },
         ]
         super()._write_provenance(output_folder, prefix, records)
+
+    def _convert_psms(self, msms_file, sdrf_file, output_path, spectral_data, ontology_entries, evidence_feature_ids=None):
+        """Write PSMs and collect their ontology and source mappings."""
+        with MaxQuantPsmAdapter(
+            duckdb_memory=self._memory,
+            duckdb_threads=self._cpus,
+        ) as adapter:
+            adapter.convert(
+                msms_path=str(msms_file),
+                output_path=str(output_path),
+                chunksize=_BATCH_SIZE,
+                spectral_data=spectral_data,
+                sdrf_path=str(sdrf_file) if sdrf_file else None,
+                evidence_feature_ids=evidence_feature_ids,
+            )
+            ontology_entries.extend(score_ontology_entries(adapter.get_discovered_scores(), view=PSM))
+            self._resolved_mappings_by_view[PSM] = adapter.get_resolved_columns()
+
+    def _convert_features(self, evidence_file, protein_groups_file, sdrf_file, output_path, ontology_entries, link_evidence):
+        """Write features and their pepmap; return the evidence id -> feature_id map and whether a pepmap was written."""
+        with MaxQuantFeatureAdapter(
+            duckdb_memory=self._memory,
+            duckdb_threads=self._cpus,
+        ) as adapter:
+            adapter.convert(
+                evidence_path=str(evidence_file),
+                output_path=str(output_path),
+                sdrf_path=str(sdrf_file) if sdrf_file else None,
+                protein_groups_path=(str(protein_groups_file) if protein_groups_file else None),
+                chunksize=_BATCH_SIZE,
+                link_evidence=link_evidence,
+            )
+            ontology_entries.extend(score_ontology_entries(adapter.get_discovered_scores(), view=FEATURE))
+            self._resolved_mappings_by_view[FEATURE] = adapter.get_resolved_columns()
+            wrote_pepmap = adapter.write_pepmap(str(output_path).replace(".feature.parquet", ".pepmap.parquet"))
+            return adapter.evidence_feature_ids, wrote_pepmap
+
+    def _convert_pg(self, protein_groups_file, evidence_file, sdrf_file, output_path, ontology_entries):
+        """Write protein groups and collect their source mappings."""
+        with MaxQuantPgAdapter(
+            duckdb_memory=self._memory,
+            duckdb_threads=self._cpus,
+        ) as adapter:
+            adapter.convert(
+                protein_groups_path=str(protein_groups_file),
+                output_path=str(output_path),
+                sdrf_path=str(sdrf_file) if sdrf_file else None,
+                evidence_path=str(evidence_file) if evidence_file else None,
+                chunksize=_BATCH_SIZE,
+            )
+            ontology_entries.extend(score_ontology_entries(adapter.get_discovered_scores(), view=PG))
+            self._resolved_mappings_by_view[PG] = adapter.get_resolved_columns()
+        write_protein_view(str(protein_groups_file), str(output_path).replace(".pg.parquet", ".protein.parquet"))
+
+    def _convert_sites(self, sites_files, evidence_file, sdrf_file, output_path) -> None:
+        """Write the site view of the ``Sites.txt`` tables."""
+        with (
+            MaxQuantPgAdapter(duckdb_memory=self._memory, duckdb_threads=self._cpus) as adapter,
+            SiteWriter(output_path) as writer,
+        ):
+            adapter.write_sites(sites_files, evidence_file, sdrf_file, writer)
+
+    def _write_conversion_metadata(self, output_folder, prefix, structures, project_accession, ontology_entries):
+        """Write field ontology, provenance, and dataset metadata."""
+        for view_name, mappings in self._resolved_mappings_by_view.items():
+            ontology_entries.extend(
+                field_ontology_entries(
+                    view=view_name,
+                    resolved_mappings=mappings,
+                    tool_name=get_tool_meta("maxquant")["tool_name"],
+                )
+            )
+
+        self._write_ontology(output_folder, prefix, ontology_entries)
+        self._write_provenance(output_folder, prefix, sorted(structures))
+        self._write_dataset(
+            output_folder,
+            prefix,
+            project_accession,
+            software_name="MaxQuant",
+            software_version=None,
+        )

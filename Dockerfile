@@ -11,7 +11,7 @@
 # Run:
 #   docker run --rm -v $(pwd):/data ghcr.io/bigbio/qpx:dev convert diann --help
 
-FROM python:3.11-slim-bookworm
+FROM python:3.11-slim-trixie
 
 # Runtime system deps required by pyOpenMS (see environment.yml).
 # hadolint ignore=DL3008
@@ -22,14 +22,14 @@ RUN apt-get update \
 # hatch-vcs derives the version from git history; when the build context lacks
 # a .git directory (typical Docker builds), fall back to this placeholder.
 ARG QPX_VERSION=0.0.0.dev0
-ENV SETUPTOOLS_SCM_PRETEND_VERSION=${QPX_VERSION}
+ENV SETUPTOOLS_SCM_PRETEND_VERSION_FOR_QPX=${QPX_VERSION}
 
 # Minimal build inputs required by ``pip install .`` under hatchling.
 WORKDIR /src
 COPY pyproject.toml README.md LICENSE ./
 COPY qpx ./qpx
 
-RUN pip install --no-cache-dir --upgrade pip==24.0 \
+RUN pip install --no-cache-dir --upgrade pip==26.3 \
  && pip install --no-cache-dir . \
  && rm -rf /src
 

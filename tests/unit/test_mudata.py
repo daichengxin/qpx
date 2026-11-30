@@ -16,7 +16,10 @@ from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
+from scipy import sparse
 
 mudata = pytest.importorskip("mudata")
 anndata = pytest.importorskip("anndata")
@@ -24,15 +27,54 @@ anndata = pytest.importorskip("anndata")
 from qpx.converters.orchestrator import BaseOrchestrator  # noqa: E402
 from qpx.dataset import Dataset  # noqa: E402
 from qpx.mudata import (  # noqa: E402
-    _LABEL_FIELD_QUERIES,
+    _LABEL_QUERIES,
     _attach_uns_metadata,
     _detect_intensity_label,
-    _detect_label_field,
+    _pivot_arrow_to_sparse,
     build_mudata,
 )
 from qpx.version import QPX_SPEC_VERSION  # noqa: E402
 from qpx.writers import FeatureWriter, PgWriter, RunWriter  # noqa: E402
 from tests.conftest import make_feature_record, make_pg_record, make_run_record  # noqa: E402
+
+
+def _pivot_to_sparse(
+    df: pd.DataFrame,
+    row_col: str,
+    col_col: str,
+    value_col: str,
+    row_index: pd.Index,
+    col_index: pd.Index,
+) -> sparse.csr_matrix:
+    """Pivot a long-form DataFrame into a sparse CSR matrix.
+
+    Parameters
+    ----------
+    df : DataFrame
+        Long-form data with at least *row_col*, *col_col*, *value_col*.
+    row_col, col_col, value_col : str
+        Column names for rows, columns, and values.
+    row_index, col_index : pd.Index
+        Pre-built indices that define the matrix shape.
+
+    Returns
+    -------
+    scipy.sparse.csr_matrix
+    """
+    row_pos = row_index.get_indexer(df[row_col])
+    col_pos = col_index.get_indexer(df[col_col])
+
+    # Drop entries that did not match (-1)
+    mask = (row_pos >= 0) & (col_pos >= 0)
+    data = df[value_col].values[mask].astype(np.float32)
+    row_pos = row_pos[mask]
+    col_pos = col_pos[mask]
+
+    mat = sparse.coo_matrix(
+        (data, (row_pos, col_pos)),
+        shape=(len(row_index), len(col_index)),
+    )
+    return mat.tocsr()
 
 
 class _FakeResult:
@@ -58,13 +100,14 @@ class _FakeEngine:
 
 
 class _FakeRowResult:
-    """Returns a single-row fetchone() result."""
+    """Returns a single-row fetchall() result."""
 
     def __init__(self, value) -> None:
         self._value = value
 
-    def fetchone(self):
-        return (self._value,) if self._value is not None else None
+    def fetchall(self):
+        """Return the value as one row, or no rows when it is None."""
+        return [(self._value,)] if self._value is not None else []
 
     def fetchdf(self) -> pd.DataFrame:
         return pd.DataFrame()
@@ -79,8 +122,6 @@ class _TableAwareEngine:
     def execute(self, sql: str, params=None) -> _FakeRowResult:  # noqa: ARG002
         for table, label in self._table_labels.items():
             if table in sql:
-                if "typeof" in sql.lower():
-                    return _FakeRowResult('STRUCT("label" VARCHAR, intensity FLOAT)[]')
                 return _FakeRowResult(label)
         return _FakeRowResult(None)
 
@@ -185,9 +226,9 @@ def test_attach_uns_metadata_allows_hdf5_write(tmp_path):
 
 
 def test_label_field_query_generates_table_specific_sql():
-    """_LABEL_FIELD_QUERIES must embed the table name, not hardcode 'feature'."""
-    sql_feat = _LABEL_FIELD_QUERIES[("label", "feature")]
-    sql_pg = _LABEL_FIELD_QUERIES[("label", "pg")]
+    """_LABEL_QUERIES must embed the table name, not hardcode 'feature'."""
+    sql_feat = _LABEL_QUERIES["feature"]
+    sql_pg = _LABEL_QUERIES["pg"]
     assert "feature" in sql_feat and "pg" not in sql_feat
     assert "pg" in sql_pg and "feature" not in sql_pg
 
@@ -207,7 +248,8 @@ def _write_quant_bundle(tmp_path, prefix, feature_intensities, protein_intensiti
     with FeatureWriter(tmp_path / f"{prefix}.feature.parquet") as writer:
         writer.write_batch([make_feature_record(intensities=feature_intensities)])
     with PgWriter(tmp_path / f"{prefix}.pg.parquet") as writer:
-        writer.write_batch([make_pg_record(intensities=protein_intensities)])
+        # The group of the feature's default pg_accessions, so the two link.
+        writer.write_batch([make_pg_record(intensities=protein_intensities, pg_accessions=["P12345"])])
 
     run = make_run_record()
     run["samples"] = [
@@ -477,6 +519,30 @@ def test_build_mudata_lfq_default_stays_run_level(tmp_path):
     assert list(precursor.obs["sample_accession"]) == ["lfq-run_01-LFQ", "lfq-run_02-LFQ"]
 
 
+def test_run_without_optional_columns_keeps_sample_metadata(tmp_path):
+    """fraction and instrument may be absent from run (bigbio/qpx#356); readers fill them with null."""
+    _write_quant_bundle(
+        tmp_path,
+        "z",
+        [{"label": "TMT126", "intensity": 100.0}, {"label": "TMT127N", "intensity": 200.0}],
+        [{"label": "TMT126", "intensity": 1000.0}, {"label": "TMT127N", "intensity": 2000.0}],
+    )
+    run_path = tmp_path / "z.run.parquet"
+    pq.write_table(pq.read_table(run_path, columns=["run_accession", "run_file_name", "samples"]), run_path)
+
+    dataset = Dataset(tmp_path, file_prefix="z")
+    try:
+        precursor = build_mudata(dataset, modalities=["precursors"]).mod["precursors"]
+        quantified = dataset.feature.for_quantification(dataset).to_df()
+    finally:
+        dataset.close()
+
+    assert list(precursor.obs["sample_accession"]) == ["z_TMT126", "z_TMT127N"]
+    assert {"fraction", "instrument"} <= set(precursor.obs.columns)
+    assert sorted(quantified["sample_accession"]) == ["z_TMT126", "z_TMT127N"]
+    assert quantified["fraction"].isna().all()
+
+
 def test_build_mudata_lfq_all_labels_keeps_sample_accession(tmp_path):
     """all_intensity_labels=True (orchestrator path) must not drop LFQ metadata.
 
@@ -505,11 +571,8 @@ def test_build_mudata_lfq_all_labels_keeps_sample_accession(tmp_path):
     assert list(precursor.obs["sample_accession"]) == ["lfq-run_01-LFQ", "lfq-run_02-LFQ"]
 
 
-def test_detect_label_field_uses_label_for_current_schema(tmp_path):
-    """The current intensities struct is {label, intensity}; queries must use i.label.
-
-    Guards the schema drift where some paths hardcoded i.channel.
-    """
+def test_precursor_queries_match_label_entries(tmp_path):
+    """The intensities struct is {label, intensity}; the precursor queries must match its rows."""
     _write_multi_run_bundle(
         tmp_path,
         "tmt",
@@ -518,8 +581,6 @@ def test_detect_label_field_uses_label_for_current_schema(tmp_path):
 
     dataset = Dataset(tmp_path, file_prefix="tmt")
     try:
-        assert _detect_label_field(dataset._engine, "feature") == "label"
-        assert _detect_label_field(dataset._engine, "pg") == "label"
         # The label queries must actually match rows (non-empty intensity matrix).
         mdata = build_mudata(dataset, modalities=["precursors"])
         assert mdata.mod["precursors"].X.nnz > 0
@@ -600,7 +661,7 @@ class TestArrowPivotEquivalence:
         """The Arrow pivot produces the same sparse matrix as pandas."""
         import pyarrow as pa
 
-        from qpx.mudata import _pivot_arrow_to_sparse, _pivot_to_sparse
+        from qpx.mudata import _pivot_arrow_to_sparse
 
         df = self._frame()
         rows = pd.Index(sorted(df["observation_id"].unique()), name="observation_id")
@@ -616,7 +677,7 @@ class TestArrowPivotEquivalence:
         """A value absent from the index must be dropped, exactly as get_indexer does."""
         import pyarrow as pa
 
-        from qpx.mudata import _pivot_arrow_to_sparse, _pivot_to_sparse
+        from qpx.mudata import _pivot_arrow_to_sparse
 
         df = self._frame()
         rows = pd.Index(["r1|L", "r2|L"], name="observation_id")  # r3|L deliberately absent
@@ -632,7 +693,7 @@ class TestArrowPivotEquivalence:
         """A null Arrow dictionary code is unmatched, not a NumPy index."""
         import pyarrow as pa
 
-        from qpx.mudata import _pivot_arrow_to_sparse, _pivot_to_sparse
+        from qpx.mudata import _pivot_arrow_to_sparse
 
         df = pd.DataFrame(
             {
@@ -661,11 +722,11 @@ class TestArrowPivotEquivalence:
         expected = pd.Index(sorted(df["precursor_id"].unique()), name="precursor_id")
         assert list(_sorted_unique(table, "precursor_id")) == list(expected)
 
-    def test_prepare_observations_arrow_matches_pandas(self):
-        """Arrow observation preparation matches the pandas implementation."""
+    def test_prepare_observations_arrow(self):
+        """Every run/label pair becomes one sorted observation with its lookup keys."""
         import pyarrow as pa
 
-        from qpx.mudata import _prepare_observations, _prepare_observations_arrow
+        from qpx.mudata import _prepare_observations_arrow
 
         df = pd.DataFrame(
             {
@@ -675,13 +736,12 @@ class TestArrowPivotEquivalence:
                 "intensity": [1.0, 2.0, 3.0],
             }
         )
-        _, pandas_col, pandas_index, pandas_keys = _prepare_observations(df, None)
         _, arrow_col, arrow_index, arrow_keys = _prepare_observations_arrow(pa.Table.from_pandas(df), None)
 
-        assert arrow_col == pandas_col
-        assert list(arrow_index) == list(pandas_index)
-        assert list(arrow_keys["run_file_name"]) == list(pandas_keys["run_file_name"])
-        assert list(arrow_keys["intensity_label"]) == list(pandas_keys["intensity_label"])
+        assert arrow_col == "observation_id"
+        assert list(arrow_index) == ["r1|L", "r1|M", "r2|L"]
+        assert list(arrow_keys["run_file_name"]) == ["r1", "r1", "r2"]
+        assert list(arrow_keys["intensity_label"]) == ["L", "M", "L"]
 
 
 def test_protein_var_gene_names_serialise_when_every_gene_is_null(tmp_path):
@@ -886,3 +946,18 @@ class TestFailedModalitiesAreReported:
         reloaded = mu.read_h5mu(str(path))
 
         assert reloaded.uns["qpx_failed_modalities"]["precursors"].startswith("ArrowInvalid")
+
+
+def test_pivot_stores_no_cell_for_a_null_quantity():
+    """A null means not measured and stores nothing, while a measured zero stays stored."""
+    table = pa.table(
+        {
+            "row": pa.array(["a", "b", "c"]).dictionary_encode(),
+            "col": pa.array(["s1", "s1", "s1"]).dictionary_encode(),
+            "value": pa.array([1.5, None, 0.0], type=pa.float32()),
+        }
+    )
+
+    matrix = _pivot_arrow_to_sparse(table, "row", "col", "value", pd.Index(["a", "b", "c"]), pd.Index(["s1"])).tocoo()
+
+    assert sorted(zip(matrix.row.tolist(), matrix.data.tolist())) == [(0, 1.5), (2, 0.0)]

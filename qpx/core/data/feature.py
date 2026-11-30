@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING
 
 from qpx.core.convert import QueryResult
 from qpx.core.data.base import BaseStructure
 from qpx.core.data.loader import load_schema
 from qpx.core.query import _escape_sql_string
+from qpx.core.sample_sql import feature_sample_ctes
 from qpx.core.sql import sql_build
-
-logger = logging.getLogger(__name__)
 
 FeatureSchema = load_schema("feature")
 
@@ -24,6 +22,14 @@ class Feature(BaseStructure):
 
     _schema_class = FeatureSchema
 
+    @classmethod
+    def from_file(cls, path, **engine_kwargs) -> Feature:
+        """Open a standalone feature.parquet file, guarding the pre-1.0 ``channel`` layout."""
+        from qpx.version import check_feature_file_compatible
+
+        check_feature_file_compatible(path)
+        return super().from_file(path, **engine_kwargs)
+
     def unique_proteins(self) -> list[str]:
         """Get all unique anchor proteins."""
         stmt = sql_build("SELECT DISTINCT anchor_protein FROM $src", src=self._query.source)
@@ -31,41 +37,56 @@ class Feature(BaseStructure):
         return [row[0] for row in result.fetchall()]
 
     def by_protein(self, protein: str) -> Feature:
-        """Filter features by anchor protein."""
+        """Filter features by anchor protein: those of every group the protein leads."""
         return self.filter(f"anchor_protein = '{_escape_sql_string(protein)}'")
+
+    def by_group(self, accessions: list[str]) -> Feature:
+        """Filter to the features of the protein group whose membership is exactly ``accessions``, in any order."""
+        members = ", ".join(f"'{_escape_sql_string(accession)}'" for accession in accessions)
+        return self.filter(f"list_sort(list_transform(pg_accessions, lambda x: x.accession)) = list_sort([{members}])")
 
     def by_run(self, run_file_name: str) -> Feature:
         """Filter features by run file."""
         return self.filter(f"run_file_name = '{_escape_sql_string(run_file_name)}'")
+
+    def confident(self, max_qvalue: float = 0.01) -> Feature:
+        """Filter to target features at or below a run-level precursor q-value, else their peptide q-value."""
+        return self.filter(f"is_decoy = false AND COALESCE(precursor_qvalue, peptide_qvalue) <= {float(max_qvalue)}")
 
     def peptide_intensities(self) -> QueryResult:
         """
         Flatten intensities: one row per (peptide, label, intensity).
         Useful for downstream analysis and plotting.
         """
-        ilf = self._intensity_label_field()
         stmt = sql_build(
             """SELECT sequence, peptidoform, charge, anchor_protein,
-               run_file_name, i.$ilf AS label, i.intensity
+               run_file_name, i.label, i.intensity
         FROM $src,
              UNNEST(intensities) AS _t(i)""",
-            ilf=ilf,
             src=self._query.source,
         )
-        return QueryResult(self._engine.execute(stmt))
+        return QueryResult(self._engine.connection, stmt)
 
-    def _intensity_label_field(self) -> str:
-        """Detect whether the intensities struct uses 'label' (new) or 'channel' (old)."""
-        try:
-            stmt = sql_build("SELECT typeof(intensities) FROM $src LIMIT 1", src=self._query.source)
-            row = self._engine.execute(stmt).fetchone()
-            if row:
-                type_str = row[0].lower()
-                if "channel" in type_str and "label" not in type_str:
-                    return "channel"
-        except Exception:
-            logger.debug("Failed to detect intensities struct type", exc_info=True)
-        return "label"
+    def intensities_wide(self, labels: list[str] | None = None) -> QueryResult:
+        """One row per feature with one intensity column per label; *labels* picks the columns, default all."""
+        if labels is None:
+            stmt = sql_build(
+                "SELECT DISTINCT i.label FROM $src, UNNEST(intensities) AS t(i) WHERE i.label IS NOT NULL ORDER BY 1",
+                src=self._query.source,
+            )
+            labels = [row[0] for row in self._engine.execute(stmt).fetchall()]
+        columns = "".join(
+            f""", MAX(i.intensity) FILTER (WHERE i.label = '{_escape_sql_string(label)}') AS "{label.replace('"', '""')}\""""
+            for label in labels
+        )
+        stmt = sql_build(
+            "SELECT feature_id, peptidoform, charge, anchor_protein, run_file_name$columns "
+            "FROM $src, UNNEST(intensities) AS t(i) "
+            "GROUP BY feature_id, peptidoform, charge, anchor_protein, run_file_name",
+            src=self._query.source,
+            columns=columns,
+        )
+        return QueryResult(self._engine.connection, stmt)
 
     def for_quantification(self, dataset: Dataset) -> QueryResult:
         """
@@ -77,27 +98,19 @@ class Feature(BaseStructure):
         sample_accession, label, intensity, run_file_name,
         biological_replicate, fraction.
         """
-        ilf = self._intensity_label_field()
-        # Old schema has sample_accession in intensities struct, join on that.
-        # New schema has label in intensities struct, join on label.
-        if ilf == "channel":
-            join_cond = "i.sample_accession = rs.sample_accession"
-            label_expr = "i.channel"
-        else:
-            join_cond = "(i.label = rs.label OR len(r.samples) = 1)"
-            label_expr = "rs.label"
-        stmt = sql_build(
-            """SELECT f.sequence, f.peptidoform, f.charge, f.anchor_protein,
-               rs.sample_accession, $label_expr AS label, i.intensity,
-               f.run_file_name, rs.biological_replicate, r.fraction
-        FROM $src f
-        JOIN run r ON f.run_file_name = r.run_file_name,
-             UNNEST(r.samples) AS _t1(rs),
-             UNNEST(f.intensities) AS _t2(i)
-        WHERE $join_cond""",
-            ilf=ilf,
-            src=self._query.source,
-            join_cond=join_cond,
-            label_expr=label_expr,
+        # fraction is an optional run column: an absent one reads as null.
+        fraction = self._engine.optional_columns("run", "r", ("fraction",))
+        ctes = feature_sample_ctes(
+            ("sequence", "peptidoform", "charge", "anchor_protein"),
+            source=self._query.source,
+            run_extra=(", " + fraction, ", fraction"),
         )
-        return QueryResult(self._engine.execute(stmt))
+        stmt = (
+            ctes
+            + """
+        SELECT sequence, peptidoform, charge, anchor_protein,
+               sample_accession, sample_label AS label, intensity,
+               run_file_name, biological_replicate, fraction
+        FROM feature_samples"""
+        )
+        return QueryResult(self._engine.connection, stmt)

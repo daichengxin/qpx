@@ -32,17 +32,17 @@ qpxc convert maxquant \
 # Step 2: Protein quantification (DirectLFQ)
 echo "Running protein quantification..."
 qpxc transform quantify \
-    --feature-path $OUTPUT_DIR/feature.parquet \
+    --feature-path $OUTPUT_DIR/diann.feature.parquet \
     --method directlfq \
     -o $OUTPUT_DIR/proteins_directlfq.parquet
 
 # Step 3: Validate the QPX output
 echo "Validating dataset..."
-qpxc validate --dataset-path $OUTPUT_DIR
+qpxc validate --dataset $OUTPUT_DIR
 
 # Step 4: Inspect dataset info
 echo "Dataset info..."
-qpxc info --dataset-path $OUTPUT_DIR
+qpxc info --dataset $OUTPUT_DIR
 
 echo "Workflow complete!"
 echo "Results:"
@@ -62,16 +62,16 @@ Compute protein-level quantification from QPX feature data.
 
 # iBAQ quantification (requires FASTA database)
 qpxc transform quantify \
-    --feature-path ./output/feature.parquet \
+    --feature-path ./output/diann.feature.parquet \
     --method ibaq \
     --fasta proteome.fasta \
     -o ./output/proteins_ibaq.tsv
 
 # MaxLFQ quantification with 8 threads
 qpxc transform quantify \
-    --feature-path ./output/feature.parquet \
+    --feature-path ./output/diann.feature.parquet \
     --method maxlfq \
-    --threads 8 \
+    --max-cpus 8 \
     -o ./output/proteins_maxlfq.parquet
 
 echo "Protein quantification complete!"

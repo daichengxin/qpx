@@ -9,7 +9,7 @@ on:
   pull_request:
     branches: ["main", "dev"]
   schedule:
-    # Run full test suite daily at 2 AM UTC
+    # Run pre-commit and the unit tests daily at 2 AM UTC
     - cron: "0 2 * * *"
   workflow_dispatch:
 
@@ -20,16 +20,16 @@ jobs:
   pre-commit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           submodules: true
       - name: Set up Python 3.10
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.10"
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
       - name: Sync workspace
@@ -41,47 +41,73 @@ jobs:
     runs-on: ubuntu-latest
     needs: pre-commit
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Set up Python 3.10
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.10"
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
       - name: Sync workspace
         run: uv sync --extra dev
       - name: Run unit tests
-        run: uv run pytest -vv -m "not integration and not large_data"
+        run: uv run pytest -vv -n auto -m "not integration and not large_data"
+
+  unit-tests-prereleases:
+    # Early warning of breaking releases of DuckDB and pyOpenMS, which have broken every published QPX version before.
+    runs-on: ubuntu-latest
+    needs: pre-commit
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+      - name: Sync workspace
+        run: uv sync --extra dev
+      - name: Install pre-releases
+        run: uv pip install --pre --upgrade duckdb pyopenms
+      - name: Show versions
+        run: uv run --no-sync python -c "import duckdb, pyopenms; print('duckdb', duckdb.__version__, 'pyopenms', pyopenms.__version__)"
+      - name: Run unit tests on pre-releases
+        run: uv run --no-sync pytest -vv -n auto -m "not integration and not large_data"
 
   unit-tests-duckdb-floor:
-    # Exercise the declared DuckDB floor (pyproject: duckdb>=1.3.0) so the floor is
+    # Exercise the declared DuckDB floor (pyproject: duckdb>=1.5.0) so the floor is
     # a real, tested contract — not just the latest resolved DuckDB. (The floor is
-    # 1.3.0 because older DuckDB, e.g. 1.1.3, emits Arrow map columns with
-    # non-required keys that pyarrow>=14 rejects — surfaced by this job.) The
+    # 1.5.0 because it is the first release with to_arrow_table()/to_arrow_reader()
+    # on both connections and relations; DuckDB 2.0 removed the fetch_* names.) The
     # numbered_pg row-id join also uses AS MATERIALIZED so a plain CTE cannot inline.
     runs-on: ubuntu-latest
     needs: pre-commit
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Set up Python 3.10
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.10"
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
       - name: Sync workspace
         run: uv sync --extra dev
       - name: Pin DuckDB to the declared floor
-        run: uv pip install "duckdb==1.3.0"
+        run: uv pip install "duckdb==1.5.0"
       - name: Show DuckDB version
         run: uv run --no-sync python -c "import duckdb; print('duckdb', duckdb.__version__)"
       - name: Run unit tests on the DuckDB floor
-        run: uv run --no-sync pytest -vv -m "not integration and not large_data"
+        run: uv run --no-sync pytest -vv -n auto -m "not integration and not large_data"

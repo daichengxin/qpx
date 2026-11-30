@@ -9,13 +9,19 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from pathlib import Path
+from collections.abc import Callable, Iterable
 
 import duckdb
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
+from qpx.converters.ptm import compute_precursor_mz
+from qpx.core.cleavage import count_missed_cleavages
 from qpx.core.engine import create_converter_connection
-from qpx.core.scores import score_ontology_entries
-from qpx.core.sql import escape_path, sql_build, validate_table
+from qpx.core.sql import escape_path, sql_build, validate_identifier, validate_table
+from qpx.core.struct_lists import file_layouts, restore_sql
+from qpx.writers.pepmap import PepMapWriter
 
 
 def resolve_columns(
@@ -50,20 +56,15 @@ class BaseConverter(ABC):
         1. Load tool output into DuckDB tables
         2. SQL transform into QPX schema columns
         3. Stream results into a Writer (FeatureWriter, PsmWriter, etc.)
-
-    After conversion, call ``write_score_ontology()`` to emit ontology
-    entries for all discovered score names.
     """
 
     def __init__(
         self,
-        duckdb_memory: str = "16GB",
-        duckdb_threads: int = 4,
+        duckdb_memory: str | None = None,
+        duckdb_threads: int | None = None,
         conn: duckdb.DuckDBPyConnection | None = None,
-        compression: str = "zstd",
     ):
         self.logger = logging.getLogger(f"{self.__class__.__module__}.{self.__class__.__name__}")
-        self._compression = compression
         if conn is not None:
             self._conn = conn
             self._owns_conn = False
@@ -120,14 +121,125 @@ class BaseConverter(ABC):
     # Helpers shared by all converters
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _escape_path(path: str) -> str:
-        """Escape a filesystem path for safe embedding in DuckDB SQL.
+    def _write_pepmap(self, output_path: str, pepmap: dict[str, tuple[str, list[str]]], creator: str) -> bool:
+        """Write ``{peptidoform: (sequence, proteins)}`` as the pepmap view; returns whether there was anything to write."""
+        if not pepmap:
+            return False
+        records = [
+            {
+                "sequence": sequence,
+                "peptidoform": peptidoform,
+                "pg_accessions": [
+                    {"accession": acc, "start": None, "end": None, "pre": None, "post": None} for acc in accessions
+                ],
+                "is_unique": len(accessions) == 1,
+            }
+            for peptidoform, (sequence, accessions) in pepmap.items()
+        ]
+        with PepMapWriter(output_path, creator=creator) as writer:
+            writer.write_batch(records)
+        self.logger.info("Wrote %d pepmap entries to %s", len(records), output_path)
+        return True
 
-        Doubles any single-quote characters so that paths like
-        ``O'Brien/data.txt`` don't break or inject SQL.
+    @staticmethod
+    def _load_sdrf_enzyme(sdrf_path: str) -> str | None:
+        """Load the first enzyme name from SDRF for missed-cleavage computation."""
+        from qpx.core.sdrf import SDRFHandler
+
+        enzymes = SDRFHandler(sdrf_path).get_enzymes()
+        return str(enzymes[0]) if enzymes else None
+
+    def _register_precursor_lookup(self, resolved: dict, enzyme_name: str | None, to_proforma, to_modifications) -> dict:
+        """Register the distinct precursors of the ``report`` table as ``precursor_lookup``.
+
+        ``resolved`` maps the field names to the report columns; ``to_proforma`` and
+        ``to_modifications`` parse the tool's modified-sequence notation. Returns
+        ``(modified_seq, sequence, charge) -> modifications``.
         """
-        return str(path).replace("'", "''")
+        precursors = self._conn.execute(
+            sql_build(
+                "SELECT DISTINCT $mc, $sc, $cc FROM report",
+                mc=validate_identifier(resolved["modified_sequence"]),
+                sc=validate_identifier(resolved["sequence"]),
+                cc=validate_identifier(resolved["charge"]),
+            )
+        ).fetchall()
+        self.logger.info("Pre-computing %d unique precursors", len(precursors))
+
+        mods_lookup: dict[tuple[str, str, int], list | None] = {}
+        rows = []
+        for modified_seq, sequence, charge in precursors:
+            modified_seq = str(modified_seq)
+            sequence = str(sequence)
+            charge = int(charge)
+            peptidoform = to_proforma(modified_seq)
+            _, modifications = to_modifications(modified_seq, sequence)
+            calculated_mz = compute_precursor_mz(peptidoform, charge)
+            missed = count_missed_cleavages(sequence, enzyme_name) if enzyme_name else None
+            mods_lookup[(modified_seq, sequence, charge)] = modifications
+            rows.append((modified_seq, sequence, charge, peptidoform, calculated_mz, missed))
+
+        self._conn.execute("DROP TABLE IF EXISTS precursor_lookup")
+        self._conn.from_df(
+            pd.DataFrame(
+                rows,
+                columns=["modified_sequence", "sequence", "charge", "peptidoform", "calculated_mz", "missed_cleavages"],
+            )
+        ).create("precursor_lookup")
+        self.logger.info("Registered precursor_lookup temp table in DuckDB")
+        return mods_lookup
+
+    @staticmethod
+    def _assemble_feature_table(table: pa.Table, target_schema: pa.Schema, mods_array: pa.Array, pg_array: pa.Array) -> pa.Table:
+        """Assemble feature columns in schema order, casting or filling nulls."""
+        columns = {}
+        for field in target_schema:
+            if field.name == "modifications":
+                columns[field.name] = mods_array
+            elif field.name == "pg_accessions":
+                columns[field.name] = pg_array
+            elif field.name in table.schema.names:
+                col = table.column(field.name)
+                if col.type != field.type:
+                    try:
+                        col = col.cast(field.type, safe=False)
+                    except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+                        col = pa.array(col.to_pylist(), type=field.type)
+                columns[field.name] = col
+            else:
+                columns[field.name] = pa.nulls(len(table), type=field.type)
+        return pa.table(columns, schema=target_schema)
+
+    def _transform_rows_with_skip(
+        self,
+        rows: Iterable[dict],
+        transform_fn: Callable[[dict], dict | list[dict] | None],
+        debug_label: str,
+        warning_label: str = "",
+    ) -> list[dict]:
+        """Transform rows, skipping and counting only the supported row errors."""
+        records: list[dict] = []
+        skipped = 0
+        for row in rows:
+            try:
+                rec = transform_fn(row)
+                if isinstance(rec, list):
+                    records.extend(rec)
+                elif rec is not None:
+                    records.append(rec)
+            except (ValueError, TypeError, KeyError, IndexError, ArithmeticError) as exc:
+                skipped += 1
+                self.logger.debug("Skipping %s row: %s", debug_label, exc)
+        if skipped:
+            total = skipped + len(records)
+            self.logger.warning(
+                "Skipped %d / %d%s rows (%.1f%%) in batch",
+                skipped,
+                total,
+                warning_label,
+                100 * skipped / total,
+            )
+        return records
 
     def _table_exists(self, name: str) -> bool:
         """Return True if *name* is registered as a DuckDB table or view."""
@@ -141,38 +253,41 @@ class BaseConverter(ABC):
         """Load a Parquet file into a DuckDB table."""
         safe = escape_path(path)
         tbl = validate_table(table_name)
+        layouts = file_layouts(pq.read_metadata(path).metadata)
+        items = ", ".join(restore_sql(column, layout) for column, layout in layouts.items())
+        projection = sql_build("* REPLACE ($items)", items=items) if items else "*"
         self._conn.execute(
             sql_build(
-                "CREATE OR REPLACE TABLE $tbl AS SELECT * FROM read_parquet('$path')",
+                "CREATE OR REPLACE TABLE $tbl AS SELECT $projection FROM read_parquet('$path')",
                 tbl=tbl,
+                projection=projection,
                 path=safe,
             )
         )
-        count = self._conn.execute(sql_build("SELECT COUNT(*) FROM $tbl", tbl=tbl)).fetchone()[0]
+        count = self._conn.execute(sql_build("SELECT COUNT(*) FROM $tbl", tbl=tbl)).fetchall()[0][0]
         self.logger.info(f"Loaded {count:,} rows into '{table_name}' from {path}")
 
     def _query_batched(self, sql: str, batch_size: int = 500_000):
         """Execute *sql* and yield result batches as Arrow record batches.
 
-        DuckDB >= 1.0 ``fetch_record_batch()`` returns a
-        ``RecordBatchReader`` (iterable of ``RecordBatch``).
+        ``to_arrow_reader()`` returns a ``RecordBatchReader`` (iterable of
+        ``RecordBatch``) that streams the query instead of materializing it.
         """
-        result = self._conn.execute(sql)
-        reader = result.fetch_record_batch(batch_size)
+        reader = self._conn.sql(sql).to_arrow_reader(batch_size)
         for batch in reader:
             if batch.num_rows > 0:
                 yield batch
 
     # ------------------------------------------------------------------
-    # Score tracking and ontology writing
+    # Score tracking
     # ------------------------------------------------------------------
 
     def _track_scores(self, records: list[dict]) -> None:
         """Collect score names from a batch of records into ``_discovered_scores``.
 
         Scans both ``additional_scores`` and per-position scores inside
-        ``modifications`` so that phospho site localization scores (e.g.
-        phospho_sty_probability) are included in ontology.parquet.
+        ``modifications`` so that site localization scores (e.g.
+        localization_probability) are included in ontology.parquet.
         """
         for rec in records:
             scores = rec.get("additional_scores")
@@ -194,100 +309,6 @@ class BaseConverter(ABC):
                                     name = s.get("score_name")
                                     if name:
                                         self._discovered_scores.add(name)
-
-    def write_score_ontology(
-        self,
-        output_path: str | Path,
-        view: str = "psm",
-        extra_entries: list[dict] | None = None,
-    ) -> Path | None:
-        """Write ontology.parquet with CV term entries for discovered scores.
-
-        Args:
-            output_path: Path for the ontology Parquet file.
-            view: QPX view name (``"psm"``, ``"feature"``, ``"pg"``).
-            extra_entries: Additional ontology entries to include.
-
-        Returns:
-            Path to the written file, or ``None`` if no entries to write.
-        """
-        entries = score_ontology_entries(self._discovered_scores, view=view)
-        if extra_entries:
-            entries.extend(extra_entries)
-        if not entries:
-            return None
-
-        from qpx.converters.ontology_util import dedupe_ontology_entries
-        from qpx.writers.ontology import OntologyWriter
-
-        entries = dedupe_ontology_entries(entries)
-        output_path = Path(output_path)
-        with OntologyWriter(output_path, creator="qpx", compression=self._compression) as writer:
-            writer.write_batch(entries)
-        self.logger.info(
-            "Wrote %d ontology entries (%d scores) to %s",
-            len(entries),
-            len(self._discovered_scores),
-            output_path,
-        )
-        return output_path
-
-    def write_ontology(
-        self,
-        output_path: str | Path,
-        view: str = "psm",
-        resolved_mappings: dict[str, str] | None = None,
-        tool_name: str | None = None,
-        extra_entries: list[dict] | None = None,
-    ) -> Path | None:
-        """Write ontology.parquet with score + field provenance entries.
-
-        Combines:
-        1. Score ontology entries (from _discovered_scores)
-        2. Field provenance entries (from resolved column mappings)
-        3. Any extra entries passed by the converter
-
-        Args:
-            output_path: Path for the ontology Parquet file.
-            view: QPX view name.
-            resolved_mappings: QPX field -> resolved tool column name.
-            tool_name: Tool name string (e.g. "DIA-NN").
-            extra_entries: Additional ontology entries to include.
-
-        Returns:
-            Path to the written file, or None if no entries to write.
-        """
-        from qpx.core.scores import field_ontology_entries
-
-        entries = score_ontology_entries(self._discovered_scores, view=view)
-        if resolved_mappings:
-            entries.extend(
-                field_ontology_entries(
-                    view=view,
-                    resolved_mappings=resolved_mappings,
-                    tool_name=tool_name,
-                )
-            )
-        if extra_entries:
-            entries.extend(extra_entries)
-        if not entries:
-            return None
-
-        from qpx.converters.ontology_util import dedupe_ontology_entries
-        from qpx.writers.ontology import OntologyWriter
-
-        entries = dedupe_ontology_entries(entries)
-        output_path = Path(output_path)
-        with OntologyWriter(output_path, creator="qpx", compression=self._compression) as writer:
-            writer.write_batch(entries)
-        self.logger.info(
-            "Wrote %d ontology entries (%d scores, %d field mappings) to %s",
-            len(entries),
-            len(self._discovered_scores),
-            len(resolved_mappings or {}),
-            output_path,
-        )
-        return output_path
 
     # ------------------------------------------------------------------
     # Lifecycle

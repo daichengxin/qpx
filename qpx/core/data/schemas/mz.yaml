@@ -11,10 +11,12 @@ fields:
     doc: "Unique scan/spectrum identifier"
   run_file_name:
     type: string
+    optional: true
     doc: "Run file containing this spectrum (links to PSM/feature run_file_name)"
   scan:
-    type: int32
-    doc: "Scan number from native ID (links to PSM/feature scan)"
+    type: "list<int32>"
+    optional: true
+    doc: "Scan ID from native ID (array of int components; links to PSM/feature scan)"
   ms_level:
     type: int32
     required: true
@@ -31,11 +33,20 @@ fields:
     doc: "Scan start time (minutes)"
   inverse_ion_mobility:
     type: float32
+    optional: true
     doc: "Inverse ion mobility (TIMS)"
+  drift_time:
+    type: float32
+    optional: true
+    doc: "Ion mobility drift time in milliseconds (MS:1002476), for drift-tube and travelling-wave instruments"
+  compensation_voltage:
+    type: float32
+    optional: true
+    doc: "FAIMS compensation voltage in volts (MS:1001581)"
   ion_injection_time:
     type: float32
-    required: true
-    doc: "Ion injection time (ms)"
+    optional: true
+    doc: "Ion injection time (ms); null when the source does not record it"
   total_ion_current:
     type: float32
     required: true
@@ -44,6 +55,7 @@ fields:
   # Precursor info (MS2+ only)
   precursors:
     type: "list<precursor>"
+    optional: true
     doc: "Precursor ions"
 
   # Spectral data
@@ -55,8 +67,17 @@ fields:
     type: "list<float32>"
     required: true
     doc: "Intensity values"
+  ion_mobility_array:
+    type: "list<float32>"
+    optional: true
+    doc: "Ion mobility of each peak, for a spectrum whose peaks span a mobility range"
+  ion_mobility_array_unit:
+    type: string
+    optional: true
+    doc: "Unit of ion_mobility_array: 'Vs/cm^2' (1/K0) or 'ms' (drift time)"
 
   # Metadata
   cv_params:
     type: "list<cv_param>"
+    optional: true
     doc: "CV parameters"

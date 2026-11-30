@@ -6,80 +6,94 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from qpx.core.convert import QueryResult
+from qpx.core.sample_sql import feature_sample_ctes, pg_sample_ctes
+from qpx.core.sql import sql_build
 from qpx.views.base import BaseView
 
 if TYPE_CHECKING:
     from qpx.dataset import Dataset
 
 
+# The summary views count targets only, and count protein groups by membership:
+# an anchor protein can lead several groups.
+_FEATURE_GROUP_SQL = "list_sort(list_transform(f.pg_accessions, lambda x: x.accession))"
+
+_RUN_COUNTS_SQL = f"""
+        SELECT f.run_file_name,
+               COUNT(DISTINCT {_FEATURE_GROUP_SQL}) AS n_proteins,
+               COUNT(DISTINCT f.sequence) AS n_peptides,
+               COUNT(*) AS n_features
+        FROM feature f
+        WHERE NOT f.is_decoy
+        GROUP BY f.run_file_name
+        """
+
+
 class ProteinView(BaseView):
     """Protein intensity per sample — joins PG + Run."""
 
-    def intensity(self, q_value_threshold: float = 0.01) -> QueryResult:
-        q_value_threshold = float(q_value_threshold)
-        sql = """
-        WITH numbered_pg AS MATERIALIZED (
-            SELECT ROW_NUMBER() OVER () AS pg_row_id, *
-            FROM pg
-        ),
-        pg_samples AS (
-            SELECT DISTINCT p.pg_row_id, rs.sample_accession, rs.label
-            FROM numbered_pg p
-            CROSS JOIN UNNEST(list_distinct(p.grouped_runs)) AS _g(run_file_name)
-            JOIN run r USING (run_file_name)
-            CROSS JOIN UNNEST(r.samples) AS _s(rs)
+    def intensity(self, q_value_threshold: float | None = None) -> QueryResult:
+        """Target group intensity per sample and label.
+
+        ``protein_group`` (the sorted membership joined by ``;``) identifies the
+        analyte; ``protein_accession`` is the group's anchor, a display label that
+        can lead several groups. *q_value_threshold* keeps the groups whose
+        ``global_qvalue`` is at most the threshold or null; by default no
+        q-value filter is applied.
+        """
+        self._require("pg", "run")
+        threshold = (
+            ""
+            if q_value_threshold is None
+            else f"AND (p.global_qvalue IS NULL OR p.global_qvalue <= {float(q_value_threshold)!r})"
         )
+        sql = pg_sample_ctes() + sql_build(
+            """
         SELECT p.anchor_protein AS protein_accession,
-               ps.sample_accession,
+               array_to_string(list_sort(p.pg_accessions), ';') AS protein_group,
+               us.sample_accession,
                p.label,
                p.intensity,
                p.global_qvalue,
                p.gg_names AS gene_names
-        FROM numbered_pg p
-        JOIN pg_samples ps USING (pg_row_id)
-        WHERE p.label = ps.label
-          AND (p.global_qvalue IS NULL OR p.global_qvalue <= $1)
-        """
-        return QueryResult(self._engine.execute(sql, [q_value_threshold]))
+        FROM pg p
+        JOIN pg_unit_samples us
+          ON us.grouped_runs = p.grouped_runs
+         AND us.sample_label = p.label
+        WHERE NOT p.is_decoy $threshold
+        """,
+            threshold=threshold,
+        )
+        return QueryResult(self._engine.connection, sql)
 
 
 class PeptideView(BaseView):
     """Peptide intensity per sample — joins Feature + Run."""
 
     def intensity(self) -> QueryResult:
-        # The label carried by a feature intensity is not always the SDRF channel
-        # label carried by run.samples. For label-free (LFQ) runs the converters
-        # emit a generic feature label (e.g. DIA-NN's ``'raw'``) while run.samples
-        # carries the canonical ``'LFQ'`` channel, so an exact ``i.label = rs.label``
-        # join returns 0 rows. A label-free run has exactly one sample, so when the
-        # run is single-sample we attribute the intensity to that lone sample
-        # regardless of label; multiplexed (TMT/iTRAQ) runs still require an exact
-        # label match to disambiguate channels.
-        sql = """
-        SELECT f.sequence, f.peptidoform, f.charge, f.anchor_protein,
-               rs.sample_accession, rs.label AS label, i.intensity
-        FROM feature f
-        JOIN run r ON f.run_file_name = r.run_file_name,
-             UNNEST(r.samples) AS _t1(rs),
-             UNNEST(f.intensities) AS _t2(i)
-        WHERE (i.label = rs.label OR len(r.samples) = 1)
+        """Target peptide intensity per sample and label."""
+        self._require("feature", "run")
+        # A label-free run attributes its intensities to its lone sample whatever
+        # the feature label (DIA-NN's ``raw`` against the run's ``LFQ``);
+        # multiplexed runs need the exact label (see qpx.core.sample_sql).
+        sql = (
+            feature_sample_ctes(("sequence", "peptidoform", "charge", "anchor_protein"), feature_where="NOT f.is_decoy")
+            + """
+        SELECT sequence, peptidoform, charge, anchor_protein,
+               sample_accession, sample_label AS label, intensity
+        FROM feature_samples
         """
-        return QueryResult(self._engine.execute(sql))
+        )
+        return QueryResult(self._engine.connection, sql)
 
 
 class IdentificationSummaryView(BaseView):
-    """Per-run summary: proteins, peptides, features."""
+    """Per-run summary: protein groups, peptides, features."""
 
     def summary(self) -> QueryResult:
-        sql = """
-        SELECT f.run_file_name,
-               COUNT(DISTINCT f.anchor_protein) AS n_proteins,
-               COUNT(DISTINCT f.sequence) AS n_peptides,
-               COUNT(*) AS n_features
-        FROM feature f
-        GROUP BY f.run_file_name
-        """
-        return QueryResult(self._engine.execute(sql))
+        """Target protein groups, peptide sequences and features per run."""
+        self._require("feature")
+        return QueryResult(self._engine.connection, _RUN_COUNTS_SQL)
 
     def plot(self):
         """Bar chart of identifications per run."""
@@ -100,15 +114,9 @@ class RunSummaryView(BaseView):
     """Per-run statistics with intensity distribution."""
 
     def summary(self):
-        sql = """
-        SELECT f.run_file_name,
-               COUNT(DISTINCT f.sequence) AS n_peptides,
-               COUNT(DISTINCT f.anchor_protein) AS n_proteins,
-               COUNT(*) AS n_features
-        FROM feature f
-        GROUP BY f.run_file_name
-        """
-        return self._execute_cached("run_summary", sql)
+        """Target peptide sequences, protein groups and features per run (cached)."""
+        self._require("feature")
+        return self._execute_cached("run_summary", _RUN_COUNTS_SQL)
 
     def plot(self):
         """Bar chart of run-level statistics."""
@@ -129,13 +137,15 @@ class ModificationView(BaseView):
     """Modification frequency across PSMs."""
 
     def frequency(self):
+        """Target PSMs and peptide sequences per modification."""
+        self._require("psm")
         sql = """
         SELECT m.name AS modification_name,
                m.accession AS modification_accession,
                COUNT(*) AS n_psms,
                COUNT(DISTINCT p.sequence) AS n_peptides
         FROM psm p, UNNEST(p.modifications) AS _t(m)
-        WHERE p.modifications IS NOT NULL
+        WHERE p.modifications IS NOT NULL AND NOT p.is_decoy
         GROUP BY m.name, m.accession
         ORDER BY n_psms DESC
         """
@@ -160,9 +170,11 @@ class QualityControlView(BaseView):
     """Dataset-wide QC metrics."""
 
     def metrics(self):
-        sql = """
+        """Target peptide sequences, protein groups, runs and features of the dataset (cached)."""
+        self._require("feature")
+        sql = f"""
         SELECT COUNT(DISTINCT f.sequence) AS unique_peptides,
-               COUNT(DISTINCT f.anchor_protein) AS unique_proteins,
+               COUNT(DISTINCT {_FEATURE_GROUP_SQL}) AS unique_proteins,
                COUNT(DISTINCT f.run_file_name) AS n_runs,
                COUNT(*) AS total_features
         FROM feature f
@@ -207,6 +219,7 @@ class SampleSummaryView(BaseView):
 
     def peptides_per_run(self):
         """Count distinct peptide sequences per run."""
+        self._require("feature")
         sql = """
         SELECT f.run_file_name,
                COUNT(DISTINCT f.sequence) AS n_peptides
@@ -218,37 +231,40 @@ class SampleSummaryView(BaseView):
         return self._execute_cached("peptides_per_run", sql)
 
     def peptides_per_sample(self):
-        """Count distinct peptide sequences per sample (joins Feature + Run)."""
-        sql = """
-        SELECT rs.sample_accession,
-               COUNT(DISTINCT f.sequence) AS n_peptides
-        FROM feature f
-        JOIN run r ON f.run_file_name = r.run_file_name,
-             UNNEST(r.samples) AS _t(rs)
-        WHERE f.is_decoy = false
-        GROUP BY rs.sample_accession
-        ORDER BY rs.sample_accession
+        """Count distinct peptide sequences per sample, resolved through the label of each intensity."""
+        self._require("feature", "run")
+        sql = (
+            feature_sample_ctes(("sequence",), feature_where="f.is_decoy = false")
+            + """
+        SELECT sample_accession, COUNT(DISTINCT sequence) AS n_peptides
+        FROM feature_samples
+        GROUP BY sample_accession
+        ORDER BY sample_accession
         """
+        )
         return self._execute_cached("peptides_per_sample", sql)
 
     def proteins_per_sample(self):
-        """Count distinct proteins per sample (joins PG + Run)."""
-        # Pre-explode grouped_runs so the run join is a hash-join on
-        # run_file_name instead of a nested-loop list_contains predicate.
-        sql = """
-        WITH pg_runs AS (
-            SELECT p.anchor_protein, p.is_decoy, gr AS run_file_name
-            FROM pg p, UNNEST(p.grouped_runs) AS _g(gr)
-        )
-        SELECT rs.sample_accession,
-               COUNT(DISTINCT pg.anchor_protein) AS n_proteins
-        FROM pg_runs pg
-        JOIN run r ON pg.run_file_name = r.run_file_name,
-             UNNEST(r.samples) AS _t(rs)
-        WHERE pg.is_decoy = false
+        """Count distinct protein groups per sample.
+
+        A row resolves to its sample through its label; an identification-only
+        row (no label) resolves in a single-sample run.
+        """
+        self._require("pg", "run")
+        # Any member run of grouped_runs resolves the row to its sample.
+        sql = (
+            pg_sample_ctes()
+            + """
+        SELECT rs.sample_accession, COUNT(DISTINCT list_sort(p.pg_accessions)) AS n_proteins
+        FROM pg p
+        JOIN run_samples rs
+          ON rs.run_file_name = p.grouped_runs[1]
+         AND (rs.sample_label = p.label OR (p.label IS NULL AND rs.n_samples = 1))
+        WHERE p.is_decoy = false
         GROUP BY rs.sample_accession
         ORDER BY rs.sample_accession
         """
+        )
         return self._execute_cached("proteins_per_sample", sql)
 
     def plot(self, metric: str = "peptides_per_run"):

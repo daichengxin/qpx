@@ -1,0 +1,128 @@
+"""Transform CLI accessions implementation."""
+
+import logging
+from pathlib import Path
+from typing import Optional
+
+import click
+
+from qpx.cli.renamed import RenamedCommand
+
+
+def _accession_target_files(dataset: Path) -> list[str]:
+    """Return the accession-bearing view files of a QPX dataset, relative to it."""
+    from qpx.transforms.accession_normalizer import accession_view_files
+    from qpx.transforms.utils import discover_qpx_file_prefix
+
+    try:
+        file_prefix = discover_qpx_file_prefix(dataset)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if not any((dataset / f"{file_prefix}.{view}.parquet").is_file() for view in ("feature", "pg")):
+        raise click.ClickException(f"No feature or protein-group Parquet file found in {dataset}")
+    return [str(path.relative_to(dataset)) for path in accession_view_files(dataset, file_prefix)]
+
+
+def _copy_unchanged_accession_files(dataset: Path, out_dir: Path, target_files: list[str]) -> None:
+    """Copy files that accession normalization does not rewrite."""
+    import shutil
+
+    for f in dataset.iterdir():
+        if f.name not in target_files and f.is_file():
+            shutil.copy2(f, out_dir / f.name)
+
+
+def _refresh_derived_files(out_dir: Path) -> None:
+    """Rebuild the MuData view and the integrity record, when the dataset has them, from the rewritten views."""
+    from qpx.cli.convert.postprocess import _refresh_recorded_integrity
+    from qpx.transforms.utils import discover_qpx_file_prefix
+
+    from .dataset import _refresh_dataset_mudata
+
+    prefix = discover_qpx_file_prefix(out_dir)
+    _refresh_dataset_mudata(out_dir, prefix)
+    _refresh_recorded_integrity(out_dir, prefix)
+
+
+@click.command("normalize-accessions", cls=RenamedCommand, renamed={"--output": "--output-folder"})
+@click.option(
+    "--dataset",
+    help="Path to a QPX dataset directory",
+    required=True,
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+)
+@click.option(
+    "--in-place",
+    help="Overwrite original files instead of writing to --output-folder",
+    is_flag=True,
+)
+@click.option(
+    "--output-folder",
+    "output",
+    help="Output directory for the normalized views (required unless --in-place)",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=None,
+)
+@click.option("--verbose", help="Enable verbose logging", is_flag=True)
+def transform_normalize_accessions_cmd(
+    dataset: Path,
+    in_place: bool,
+    output: Optional[Path],
+    verbose: bool,
+):
+    """Strip the protein accessions of a QPX dataset to bare accessions.
+
+        sp|P04114|APOB_HUMAN  →  P04114
+        CONTAM_sp|CONTAM_P02768|...  →  CONTAM_P02768
+
+    Normalizes protein accessions in the feature, pg, psm, pepmap, site and
+    proteoform views, and moves the entry names into a null pg_names. Every
+    convert command already writes bare accessions; use this for datasets
+    converted by an earlier qpx. Ids stay as they are, so links survive: a file
+    whose identity composite holds an accession (pg_id) is then marked
+    identity_source=provided.
+
+    \b
+    Examples:
+        qpxc transform normalize-accessions --dataset ./my_dataset --in-place
+
+    \b
+        # To a new directory (non-destructive)
+        qpxc transform normalize-accessions \\
+            --dataset ./my_dataset --output-folder ./my_dataset_normalized
+    """
+    if verbose:
+        logging.getLogger().setLevel(logging.DEBUG)
+
+    if not in_place and output is None:
+        raise click.UsageError("Specify --in-place or --output-folder")
+
+    from qpx.transforms.accession_normalizer import normalize_parquet
+
+    # Determine output directory
+    out_dir = dataset if in_place else output
+    if out_dir != dataset:
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    target_files = _accession_target_files(dataset)
+    total_changed = 0
+    files_changed = 0
+
+    # Copy non-target files to output dir (once, outside the loop)
+    if not in_place and out_dir != dataset:
+        _copy_unchanged_accession_files(dataset, out_dir, target_files)
+
+    for fname in target_files:
+        src = dataset / fname
+        dst = out_dir / fname
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        result = normalize_parquet(parquet_path=src, output_path=dst)
+        total_changed += result["accessions_changed"]
+        files_changed += bool(result["distinct_changed"])
+        click.echo(f"  {fname}: {result['rows']:,} rows, {result['accessions_changed']:,} accessions normalized")
+
+    if files_changed:
+        _refresh_derived_files(out_dir)
+
+    click.echo(f"\nDone — {total_changed:,} accessions stripped to bare in {out_dir}")

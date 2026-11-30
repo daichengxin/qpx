@@ -1,12 +1,14 @@
 """Regression tests for identity-preserving gene annotation writes."""
 
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
 from qpx import Dataset
 from qpx.transforms.gene_mapping import (
     GeneMappingTransform,
+    _annotate_table,
     _parse_fasta_header,
     _parse_gene_names_from_fasta,
 )
@@ -14,7 +16,7 @@ from qpx.writers.feature import FeatureWriter
 from tests.conftest import make_feature_record
 
 
-def test_write_annotated_features_preserves_source_identity(tmp_path, monkeypatch):
+def test_write_annotated_features_preserves_source_identity(tmp_path):
     """Annotation must not replace a producer-specific Feature identity recipe."""
     source_dir = tmp_path / "source"
     source_dir.mkdir()
@@ -39,8 +41,6 @@ def test_write_annotated_features_preserves_source_identity(tmp_path, monkeypatc
     fasta = tmp_path / "empty.fasta"
     fasta.touch()
     transform = GeneMappingTransform(fasta)
-    source_frame = dataset.feature.to_df()
-    monkeypatch.setattr(transform, "annotate_dataset_features", lambda *_args, **_kwargs: source_frame)
 
     output_path = tmp_path / "annotated.feature.parquet"
     transform.write_annotated_features(dataset, output_path)
@@ -242,6 +242,30 @@ def test_gene_map_dataset_copy_preserves_subdirectories(tmp_path):
     assert (out_dir / "psm_shards" / "part-0.parquet").read_bytes() == b"shard-payload"
 
 
+def test_gene_map_parquet_adds_the_gene_columns_to_a_plain_file(tmp_path):
+    """A file pandas wrote, without a QPX footer or gene columns, gains both gene columns and keeps no footer keys."""
+    from click.testing import CliRunner
+
+    from qpx.cli.main import qpx_main
+
+    source = tmp_path / "plain.parquet"
+    pd.DataFrame({"pg_accessions": [["P12345"], None]}).to_parquet(source)
+    fasta = tmp_path / "db.fasta"
+    fasta.write_text(">sp|P12345|A_HUMAN a OS=Homo sapiens GN=BRCA1 PE=1 SV=2\nMKV\n")
+    out_dir = tmp_path / "annotated"
+
+    result = CliRunner().invoke(
+        qpx_main,
+        ["transform", "gene-map", "--parquet-path", str(source), "--fasta", str(fasta), "--output-folder", str(out_dir)],
+    )
+
+    assert result.exit_code == 0, result.output
+    after = pq.read_table(out_dir / source.name)
+    assert {"gg_names", "gg_accessions"} <= set(after.column_names)
+    assert after.column("gg_names").to_pylist() == [["BRCA1"], None]
+    assert not after.schema.metadata
+
+
 def test_annotate_dataframe_handles_an_empty_frame(tmp_path):
     """An empty view must not divide by zero when logging the mapped share."""
     import pandas as pd
@@ -293,6 +317,21 @@ def test_annotate_dataframe_overwrites_existing_genes_the_fasta_does_resolve(tmp
     annotated = GeneMappingTransform(fasta).annotate_dataframe(df)
 
     assert annotated["gg_names"].tolist() == [["NEWGENE"]]
+
+
+def test_annotate_table_merges_existing_large_string_genes():
+    """Existing gg_names stored as large strings (as polars writes them) are kept where the FASTA resolves none."""
+    table = pa.table(
+        {
+            "pg_accessions": pa.array([["P12345"], ["Q99999"]], type=pa.list_(pa.string())),
+            "gg_names": pa.array([["STALE"], ["KEPT"]], type=pa.list_(pa.large_string())),
+        }
+    )
+
+    annotated, mapped = _annotate_table(table, {"P12345": {"NEWGENE"}}, pa.list_(pa.string()))
+
+    assert annotated.column("gg_names").to_pylist() == [["NEWGENE"], ["KEPT"]]
+    assert mapped == 1
 
 
 def test_annotate_dataframe_reports_zero_share_for_a_fasta_without_genes(tmp_path):

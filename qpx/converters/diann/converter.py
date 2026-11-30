@@ -12,10 +12,26 @@ from qpx.converters.diann.feature_adapter import DiannFeatureAdapter
 from qpx.converters.diann.pg_adapter import DiannPgAdapter
 from qpx.converters.mappings import get_field_mappings, get_tool_meta
 from qpx.converters.orchestrator import BaseOrchestrator
-from qpx.core.constants import FEATURE, ONTOLOGY, PG, RUN, SAMPLE
+from qpx.converters.sdrf import convert_sdrf_views
+from qpx.core.constants import FEATURE, MZ, ONTOLOGY, PEPMAP, PG, RUN, SAMPLE
 from qpx.core.scores import field_ontology_entries, score_ontology_entries
 
 logger = logging.getLogger(__name__)
+
+# --fixed-mod / --var-mod NAME,MASS,SITES[,label] on the logged command line.
+_DIANN_MOD_RE = re.compile(r"--(?:fixed-mod|var-mod)\s+([^,\s]+),([-+]?[\d.]+)")
+
+
+def parse_diann_mod_masses(log_path: str | None) -> tuple[tuple[str, float], ...]:
+    """The ``(name, mass delta)`` modifications declared on the logged DIA-NN command line."""
+    if not log_path:
+        return ()
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as fh:
+            return tuple(dict.fromkeys((name, float(mass)) for line in fh for name, mass in _DIANN_MOD_RE.findall(line)))
+    except OSError:
+        logger.debug("Could not read DIA-NN log: %s", log_path)
+    return ()
 
 
 class DiaNNConverter(BaseOrchestrator):
@@ -29,17 +45,17 @@ class DiaNNConverter(BaseOrchestrator):
         sdrf_path=None,
         max_memory=None,
         max_cpus=None,
-        compression: str = "zstd",
         diann_log: str | None = None,
     ):
         self.report_path = str(report_path)
         self.sdrf_path = str(sdrf_path) if sdrf_path else None
-        self._memory = max_memory or "16GB"
-        self._threads = max_cpus or 4
-        self._compression = compression
-        self._diann_version = self._parse_diann_version(diann_log)
+        self._memory = max_memory
+        self._threads = max_cpus
+        self._diann_log = diann_log
         self._ontology_entries: list[dict] = []
         self._resolved_mappings_by_view: dict[str, dict] = {}
+        # Views written by this run, in write order; provenance lists only these.
+        self._written_views: list[str] = []
 
     def convert_features(
         self,
@@ -47,16 +63,13 @@ class DiaNNConverter(BaseOrchestrator):
         qvalue_threshold=None,
         output_folder=".",
         output_prefix=None,
-        protein_file=None,
-        partitions=None,
-        batch_size=100,
+        fragments=False,
     ):
         output_folder = Path(output_folder)
         prefix = output_prefix or "diann"
         with DiannFeatureAdapter(
             duckdb_memory=self._memory,
             duckdb_threads=self._threads,
-            compression=self._compression,
         ) as adapter:
             adapter.convert(
                 diann_report=self.report_path,
@@ -64,19 +77,23 @@ class DiaNNConverter(BaseOrchestrator):
                 mzml_info_folder=str(mzml_info_folder) if mzml_info_folder else None,
                 sdrf_path=self.sdrf_path,
                 qvalue_threshold=qvalue_threshold,
+                mod_masses=parse_diann_mod_masses(self._diann_log),
             )
             self._ontology_entries.extend(score_ontology_entries(adapter.get_discovered_scores(), view=FEATURE))
             cols = adapter.get_table_columns("report")
             self._resolved_mappings_by_view[FEATURE] = resolve_columns(get_field_mappings("diann", "feature"), cols)
+            self._written_views.append(FEATURE)
+            if adapter.write_pepmap(str(output_folder / f"{prefix}.pepmap.parquet")):
+                self._written_views.append(PEPMAP)
+            if fragments and adapter.write_fragments(str(output_folder / f"{prefix}.fragment.parquet"), qvalue_threshold):
+                self._written_views.append("fragment")
         logger.info("DIA-NN feature conversion complete")
 
     def convert_pg(
         self,
-        pg_matrix_path,
+        pg_matrix_path=None,
         output_folder=".",
         output_prefix=None,
-        batch_size=100,
-        standardized_intensities=False,
         qvalue_threshold=None,
     ):
         output_folder = Path(output_folder)
@@ -84,11 +101,10 @@ class DiaNNConverter(BaseOrchestrator):
         with DiannPgAdapter(
             duckdb_memory=self._memory,
             duckdb_threads=self._threads,
-            compression=self._compression,
         ) as adapter:
             adapter.convert(
                 diann_report=self.report_path,
-                pg_matrix_path=str(pg_matrix_path),
+                pg_matrix_path=str(pg_matrix_path) if pg_matrix_path else None,
                 sdrf_path=self.sdrf_path,
                 output_path=str(output_folder / f"{prefix}.pg.parquet"),
                 qvalue_threshold=qvalue_threshold,
@@ -96,7 +112,83 @@ class DiaNNConverter(BaseOrchestrator):
             self._ontology_entries.extend(score_ontology_entries(adapter.get_discovered_scores(), view=PG))
             cols = adapter.get_table_columns("report")
             self._resolved_mappings_by_view[PG] = resolve_columns(get_field_mappings("diann", "pg"), cols)
+        self._written_views.append(PG)
         logger.info("DIA-NN PG conversion complete")
+
+    def convert_mz(
+        self,
+        mzml_statistics_folder,
+        output_folder=".",
+        output_prefix=None,
+        matched_scans=None,
+        feature_parquet=None,
+    ):
+        """Generate the ``mz`` view from mzML-statistics MS2 spectra.
+
+        Writes only the feature-matched MS2 scans (the PSM fragment spectra).
+        ``matched_scans`` (a set of ``(run_file_name, scan)`` tuples) may be
+        supplied directly; otherwise it is read from ``feature_parquet``, the
+        generated feature view (default ``{prefix}.feature.parquet`` in
+        ``output_folder``), whose ``scan`` column links each feature to its MS2
+        scan. The view is skipped when that feature view cannot be read.
+        Peak arrays are written to the ``mz`` / ``intensity`` float32 list columns.
+        """
+        from qpx.converters.diann.mz_adapter import DiannMzAdapter
+
+        output_folder = Path(output_folder)
+        prefix = output_prefix or "diann"
+        if not mzml_statistics_folder or not list(Path(mzml_statistics_folder).glob("*_ms2_info.parquet")):
+            logger.warning("no *_ms2_info.parquet in %s; skipping m/z view", mzml_statistics_folder)
+            return None
+        if matched_scans is None:
+            matched_scans = self._extract_matched_scans_from_feature(
+                feature_parquet or output_folder / f"{prefix}.feature.parquet"
+            )
+            if matched_scans is None:
+                return None
+        adapter = DiannMzAdapter()
+        written = adapter.convert(
+            mzml_statistics_folder=str(mzml_statistics_folder),
+            output_path=str(output_folder / f"{prefix}.mz.parquet"),
+            matched_scans=matched_scans,
+        )
+        # The writer creates no file when no spectrum matched.
+        if written:
+            self._written_views.append(MZ)
+        logger.info("DIA-NN mz conversion complete")
+        return written
+
+    def _extract_matched_scans_from_feature(self, feature_parquet) -> set[tuple[str, int]] | None:
+        """Return the ``(run_file_name, scan)`` pairs from a generated feature view.
+
+        The feature view's ``scan`` column (filled by the DIA-NN feature adapter,
+        e.g. via RT matching in ``_merge_scan_info``) is the authoritative
+        feature-to-MS2-scan link. Returns ``None`` if the columns are absent.
+        """
+        import pyarrow as pa
+        import pyarrow.compute as pc
+        import pyarrow.parquet as pq
+
+        try:
+            table = pq.read_table(str(feature_parquet), columns=["run_file_name", "scan"])
+        except (FileNotFoundError, KeyError, pa.ArrowInvalid, pa.ArrowIOError):
+            logger.warning("could not read run_file_name/scan from %s; skipping m/z view", feature_parquet)
+            return None
+        scans = table.column("scan")
+        pairs = (
+            pa.table(
+                {
+                    "run": table.column("run_file_name").take(pc.call_function("list_parent_indices", [scans])),
+                    "scan": pc.call_function("list_flatten", [scans]),
+                }
+            )
+            .filter(pc.field("scan").is_valid())
+            .group_by(["run", "scan"])
+            .aggregate([])
+        )
+        matched = set(zip(pairs.column("run").to_pylist(), pairs.column("scan").to_pylist()))
+        logger.info("matched %s (run_file_name, scan) from feature view", len(matched))
+        return matched
 
     def convert_sdrf(
         self,
@@ -108,24 +200,9 @@ class DiaNNConverter(BaseOrchestrator):
         if not self.sdrf_path:
             logger.warning("No SDRF path provided — skipping sample/run conversion")
             return
-        try:
-            from qpx.converters.sdrf import SdrfConverter
-
-            with SdrfConverter() as sdrf_conv:
-                sdrf_conv.convert(
-                    sdrf_path=self.sdrf_path,
-                    sample_output=str(output_folder / f"{prefix}.sample.parquet"),
-                    run_output=str(output_folder / f"{prefix}.run.parquet"),
-                )
-                self._ontology_entries.extend(sdrf_conv.run_ontology_entries())
+        if convert_sdrf_views(self.sdrf_path, output_folder, prefix, self._ontology_entries):
+            self._written_views.extend([SAMPLE, RUN])
             logger.info("SDRF conversion complete (sample + run)")
-        except Exception as exc:
-            logger.warning("SDRF conversion skipped (incomplete SDRF?): %s", exc)
-            for suffix in (".sample.parquet", ".run.parquet"):
-                corrupt = output_folder / f"{prefix}{suffix}"
-                if corrupt.exists():
-                    corrupt.unlink()
-                    logger.debug("Removed corrupt %s", corrupt)
 
     def write_ontology(self, output_folder: str | Path, prefix: str = "diann") -> None:
         """Write combined ontology.parquet with all accumulated entries."""
@@ -138,7 +215,8 @@ class DiaNNConverter(BaseOrchestrator):
                     tool_name=get_tool_meta("diann")["tool_name"],
                 )
             )
-        self._write_ontology(Path(output_folder), prefix, entries)
+        if self._write_ontology(Path(output_folder), prefix, entries) is not None:
+            self._written_views.append(ONTOLOGY)
 
     def write_provenance(self, output_folder: str | Path, prefix: str = "diann") -> None:
         """Write provenance.parquet with DIA-NN + QPX conversion steps."""
@@ -152,7 +230,7 @@ class DiaNNConverter(BaseOrchestrator):
                 "tool_uri": None,
                 "parameters": None,
                 "config": None,
-                "output_views": [FEATURE, PG],
+                "output_views": [view for view in self._written_views if view in (FEATURE, PG, PEPMAP)],
             },
             {
                 "step_order": 2,
@@ -165,7 +243,7 @@ class DiaNNConverter(BaseOrchestrator):
                     {"key": "report_path", "value": Path(self.report_path).name},
                 ],
                 "config": None,
-                "output_views": [FEATURE, PG, SAMPLE, RUN, ONTOLOGY],
+                "output_views": list(self._written_views),
             },
         ]
         self._write_provenance(Path(output_folder), prefix, records)
@@ -184,6 +262,11 @@ class DiaNNConverter(BaseOrchestrator):
             software_name="DIA-NN",
             software_version=self._diann_version,
         )
+
+    @property
+    def _diann_version(self) -> str | None:
+        """The DIA-NN version named in the summary log."""
+        return self._parse_diann_version(self._diann_log)
 
     @classmethod
     def _parse_diann_version(cls, log_path: str | None) -> str | None:

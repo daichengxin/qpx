@@ -1,4 +1,4 @@
-"""Tests for QPX spec-version stamping and the pre-1.1 PG load guard."""
+"""Tests for QPX spec-version stamping and the PG/feature layout load guards."""
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -18,8 +18,8 @@ from tests.conftest import make_pg_record
 
 def test_spec_version_is_the_format_version():
     """The spec version is the two-component format version, distinct from the build."""
-    assert QPX_SPEC_VERSION == "1.1"
-    assert parse_spec_version(QPX_SPEC_VERSION) == (1, 1)
+    assert QPX_SPEC_VERSION == "1.3"
+    assert parse_spec_version(QPX_SPEC_VERSION) == (1, 3)
     assert parse_spec_version("1.0") < parse_spec_version("1.1")
 
 
@@ -219,3 +219,70 @@ def test_dataset_with_one_bad_pg_file_still_opens_other_structures(tmp_path):
     assert ds.sample is not None  # other structure usable
     assert "sample" in ds.available_structures
     assert ds.sample.to_df().shape[0] == 1
+
+
+def test_validation_reports_a_structure_that_could_not_be_read(tmp_path):
+    """A skipped pg fails validation, by default and when requested, instead of leaving the dataset VALID."""
+    from qpx.dataset import Dataset
+
+    prefix = tmp_path.name
+    pq.write_table(pa.table({"sample_accession": ["S1"]}), tmp_path / f"{prefix}.sample.parquet")
+    _write_old_pg_file(tmp_path / f"{prefix}.pg.parquet")
+
+    with Dataset(tmp_path) as ds:
+        assert list(ds.skipped_structures) == ["pg"]
+        for results in (ds.validate(), ds.validate(structures=["pg"])):
+            [issue] = results["pg"].issues
+            assert (issue.check, issue.severity) == ("unreadable_structure", "error")
+            assert "grouped_runs" in issue.message
+
+
+def _write_channel_feature_file(path):
+    """Synthesize a quantms.io-era feature file whose intensities are keyed by ``channel``."""
+    intensity = pa.list_(pa.struct([("sample_accession", pa.string()), ("channel", pa.string()), ("intensity", pa.float32())]))
+    pq.write_table(
+        pa.table(
+            {
+                "sequence": ["PEPTIDE"],
+                "run_file_name": ["run_01"],
+                "intensities": pa.array([[{"sample_accession": "S1", "channel": "legacy", "intensity": 42.0}]], type=intensity),
+            }
+        ),
+        str(path),
+    )
+
+
+def test_channel_keyed_feature_is_rejected(tmp_path, caplog):
+    """Feature.from_file raises on the ``channel`` layout and a Dataset skips that view."""
+    from qpx.core.data.feature import Feature
+    from qpx.dataset import Dataset
+
+    path = tmp_path / "old.feature.parquet"
+    _write_channel_feature_file(path)
+
+    with pytest.raises(QpxVersionError, match="'channel'"):
+        Feature.from_file(path)
+
+    with caplog.at_level("WARNING"):
+        ds = Dataset(tmp_path, file_prefix="old")
+    assert ds.feature is None
+    assert any("feature" in rec.message for rec in caplog.records)
+
+
+def test_feature_with_another_intensity_layout_reaches_validation(tmp_path):
+    """A feature file whose intensities are not label structs opens, and validation reports the type."""
+    from qpx.dataset import Dataset
+
+    pq.write_table(
+        pa.table(
+            {
+                "sequence": ["PEPTIDE"],
+                "run_file_name": ["run_01"],
+                "intensities": pa.array([[1.0]], type=pa.list_(pa.float64())),
+            }
+        ),
+        str(tmp_path / "bad.feature.parquet"),
+    )
+
+    issues = Dataset(tmp_path, file_prefix="bad").validate()["feature"].issues
+    assert any(issue.check == "type_mismatch" and issue.column == "intensities" for issue in issues)

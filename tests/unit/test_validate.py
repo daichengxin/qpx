@@ -294,13 +294,13 @@ def test_cli_validate(dataset_dir, feature_parquet):
 
     runner = CliRunner()
 
-    result = runner.invoke(qpx_main, ["validate", "--dataset-path", str(dataset_dir)])
+    result = runner.invoke(qpx_main, ["validate", "--dataset", str(dataset_dir)])
     assert result.exit_code == 0
     assert "VALID" in result.output
 
     result = runner.invoke(
         qpx_main,
-        ["validate", "--dataset-path", str(dataset_dir), "--structure", "feature"],
+        ["validate", "--dataset", str(dataset_dir), "--view", "feature"],
     )
     assert result.exit_code == 0
     assert "feature" in result.output
@@ -369,15 +369,39 @@ def test_blank_anchor_without_membership_not_flagged():
 
 def test_anchor_membership_skips_non_list_pg_accessions():
     """Malformed non-list ``pg_accessions`` must not raise in the membership check."""
-    from qpx.core.data.schema import _anchor_membership_issues
+    from qpx.core.data.validation import _anchor_without_membership
 
     table = pa.table({"anchor_protein": pa.array(["P1"]), "pg_accessions": pa.array(["P1;P2"])})
-    assert not _anchor_membership_issues(table, "feature", "warning")
+    assert not _anchor_without_membership(table)
 
 
 def test_anchor_membership_skips_non_string_anchor():
     """Malformed non-string ``anchor_protein`` must not raise in the membership check."""
-    from qpx.core.data.schema import _anchor_membership_issues
+    from qpx.core.data.validation import _anchor_without_membership
 
     table = pa.table({"anchor_protein": pa.array([1, 2]), "pg_accessions": pa.array([[], []], type=pa.list_(pa.string()))})
-    assert not _anchor_membership_issues(table, "feature", "warning")
+    assert not _anchor_without_membership(table)
+
+
+def test_pg_without_any_quantity_is_flagged(tmp_path):
+    """Labelled pg rows that all lack a positive intensity validate with a warning."""
+    from qpx.dataset import Dataset
+    from qpx.writers import PgWriter
+    from tests.conftest import make_pg_record
+
+    pg_class = Dataset._STRUCTURE_REGISTRY["pg"][0]
+
+    def checks(name, intensities):
+        path = tmp_path / f"{name}.pg.parquet"
+        records = [make_pg_record(anchor_protein=f"P{i}", intensities=intensities) for i in range(2)]
+        with PgWriter(path) as writer:
+            writer.write_batch(records)
+        result = pg_class.from_file(path).validate(strict=True)
+        assert result.is_valid
+        return [issue for issue in result.issues if issue.check == "no_pg_quantity"]
+
+    (issue,) = checks("unquantified", [{"label": "LFQ", "intensity": None}])
+    assert issue.severity == "warning"
+    assert "2 labelled pg row" in issue.message
+    assert not checks("identification_only", [])
+    assert not checks("quantified", [{"label": "LFQ", "intensity": 5.0}])

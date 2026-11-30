@@ -17,13 +17,16 @@ from typing import Optional
 
 import click
 
+from qpx.cli.renamed import DATASET_PATH, RenamedCommand
+from qpx.cli.resources import duckdb_resource_options
 from qpx.dataset import Dataset
 
 logger = logging.getLogger("qpx.cli.query")
 
 # Shared option for the dataset path
 _dataset_path_option = click.option(
-    "--dataset-path",
+    "--dataset",
+    "dataset_path",
     help="Path to a QPX dataset directory",
     required=True,
     type=click.Path(exists=True, file_okay=False, path_type=Path),
@@ -51,7 +54,11 @@ def query_cmd():
 # ---------------------------------------------------------------------------
 
 
-@query_cmd.command("sql")
+@query_cmd.command(
+    "sql",
+    cls=RenamedCommand,
+    renamed={**DATASET_PATH, "--structures": "--view", "--duckdb-memory": "--max-memory", "--duckdb-threads": "--max-cpus"},
+)
 @_dataset_path_option
 @click.option(
     "--sql",
@@ -72,31 +79,15 @@ def query_cmd():
     default="csv",
 )
 @click.option(
-    "--structures",
-    help="Comma-separated list of structures to load (default: all found)",
+    "--view",
+    "structures",
+    multiple=True,
+    help="View to load; repeatable (default: all found)",
+    type=click.Choice(_VALID_STRUCTURES, case_sensitive=False),
 )
-@click.option(
-    "--duckdb-memory",
-    help="DuckDB memory limit (e.g., '16GB')",
-    default="16GB",
-)
-@click.option(
-    "--duckdb-threads",
-    help="DuckDB thread count",
-    default=4,
-    type=int,
-)
+@duckdb_resource_options
 @click.option("--verbose", help="Enable verbose logging", is_flag=True)
-def query_sql_cmd(
-    dataset_path: Path,
-    sql_query: str,
-    output: Optional[Path],
-    output_format: str,
-    structures: Optional[str],
-    duckdb_memory: str,
-    duckdb_threads: int,
-    verbose: bool,
-):
+def query_sql_cmd(**kwargs):
     """Run an arbitrary SQL query against a QPX dataset.
 
     Opens the dataset, registers all (or selected) data structures as
@@ -107,34 +98,36 @@ def query_sql_cmd(
     Examples:
         # Count features per run
         qpxc query sql \\
-            --dataset-path ./PXD014414 \\
+            --dataset ./PXD014414 \\
             --sql "SELECT run_file_name, COUNT(*) AS n FROM feature GROUP BY 1"
 
+    \b
         # Join feature with run, export to CSV
         qpxc query sql \\
-            --dataset-path ./PXD014414 \\
+            --dataset ./PXD014414 \\
             --sql "SELECT f.sequence, r.run_file_name FROM feature f JOIN run r USING (run_file_name)" \\
             --output results.csv
 
-        # Query specific structures only
+    \b
+        # Load only the psm view
         qpxc query sql \\
-            --dataset-path ./PXD014414 \\
+            --dataset ./PXD014414 \\
             --sql "SELECT COUNT(*) FROM psm" \\
-            --structures psm
+            --view psm
     """
+    dataset_path = kwargs["dataset_path"]
+    sql_query = kwargs["sql_query"]
+    output = kwargs["output"]
+    output_format = kwargs["output_format"]
+    structures = kwargs["structures"]
+    verbose = kwargs["verbose"]
+
     if verbose:
         logging.getLogger().setLevel(logging.DEBUG)
 
     import qpx
 
-    structure_list = [s.strip() for s in structures.split(",")] if structures else None
-
-    with qpx.open_dataset(
-        dataset_path,
-        structures=structure_list,
-        duckdb_memory=duckdb_memory,
-        duckdb_threads=duckdb_threads,
-    ) as ds:
+    with qpx.open_dataset(dataset_path, structures=list(structures) or None) as ds:
         logger.info(f"Opened dataset: {ds}")
         logger.info(f"Executing SQL: {sql_query}")
 
@@ -153,11 +146,12 @@ def query_sql_cmd(
 # ---------------------------------------------------------------------------
 
 
-@query_cmd.command("filter")
+@query_cmd.command("filter", cls=RenamedCommand, renamed={**DATASET_PATH, "--structure": "--view"})
 @_dataset_path_option
 @click.option(
-    "--structure",
-    help="QPX data structure to filter (e.g., feature, psm, pg)",
+    "--view",
+    "structure",
+    help="QPX view to filter (e.g., feature, psm, pg)",
     required=True,
     type=click.Choice(_VALID_STRUCTURES, case_sensitive=False),
 )
@@ -188,16 +182,7 @@ def query_sql_cmd(
     default="csv",
 )
 @click.option("--verbose", help="Enable verbose logging", is_flag=True)
-def query_filter_cmd(
-    dataset_path: Path,
-    structure: str,
-    condition: str,
-    columns: Optional[str],
-    limit: Optional[int],
-    output: Optional[Path],
-    output_format: str,
-    verbose: bool,
-):
+def query_filter_cmd(**kwargs):
     """Filter a QPX data structure by a SQL condition.
 
     Opens the dataset, applies the filter condition to the specified
@@ -207,26 +192,37 @@ def query_filter_cmd(
     Examples:
         # Filter features by charge and q-value
         qpxc query filter \\
-            --dataset-path ./PXD014414 \\
-            --structure feature \\
+            --dataset ./PXD014414 \\
+            --view feature \\
             --condition "charge > 2 AND global_qvalue < 0.01"
 
+    \b
         # Filter PSMs, select specific columns
         qpxc query filter \\
-            --dataset-path ./PXD014414 \\
-            --structure psm \\
+            --dataset ./PXD014414 \\
+            --view psm \\
             --condition "is_decoy = false" \\
             --columns "sequence,charge,score" \\
             --limit 100
 
+    \b
         # Export filtered protein groups to parquet
         qpxc query filter \\
-            --dataset-path ./PXD014414 \\
-            --structure pg \\
+            --dataset ./PXD014414 \\
+            --view pg \\
             --condition "global_qvalue < 0.01" \\
             --output filtered_pg.parquet \\
             --output-format parquet
     """
+    dataset_path = kwargs["dataset_path"]
+    structure = kwargs["structure"]
+    condition = kwargs["condition"]
+    columns = kwargs["columns"]
+    limit = kwargs["limit"]
+    output = kwargs["output"]
+    output_format = kwargs["output_format"]
+    verbose = kwargs["verbose"]
+
     if verbose:
         logging.getLogger().setLevel(logging.DEBUG)
 
@@ -265,11 +261,12 @@ def query_filter_cmd(
 # ---------------------------------------------------------------------------
 
 
-@query_cmd.command("head")
+@query_cmd.command("head", cls=RenamedCommand, renamed={**DATASET_PATH, "--structure": "--view"})
 @_dataset_path_option
 @click.option(
-    "--structure",
-    help="QPX data structure to inspect (e.g., feature, psm, pg)",
+    "--view",
+    "structure",
+    help="QPX view to inspect (e.g., feature, psm, pg)",
     required=True,
     type=click.Choice(_VALID_STRUCTURES, case_sensitive=False),
 )
@@ -308,13 +305,14 @@ def query_head_cmd(
     Examples:
         # Show first 10 rows of features
         qpxc query head \\
-            --dataset-path ./PXD014414 \\
-            --structure feature
+            --dataset ./PXD014414 \\
+            --view feature
 
+    \b
         # Show 5 PSM rows with specific columns
         qpxc query head \\
-            --dataset-path ./PXD014414 \\
-            --structure psm \\
+            --dataset ./PXD014414 \\
+            --view psm \\
             -n 5 \\
             --columns "sequence,charge,score"
     """
@@ -357,6 +355,23 @@ def query_head_cmd(
 # ---------------------------------------------------------------------------
 
 
+def _json_records(df) -> str:
+    """JSON records with identity columns as decimal strings.
+
+    Identity columns are 64-bit: above 2**53 a JavaScript number rounds them and
+    lookups by id fail, so JSON carries them as strings.
+    """
+    import pandas as pd
+
+    ids = {}
+    for column in df.columns:
+        if column.endswith("_id") and pd.api.types.is_integer_dtype(df[column]):
+            ids[column] = df[column].astype("string")
+        elif column.endswith("_ids"):
+            ids[column] = df[column].map(lambda values: [str(value) for value in values], na_action="ignore")
+    return df.assign(**ids).to_json(orient="records", indent=2)
+
+
 def _write_output(df, path: Path, fmt: str):
     """Write a DataFrame to a file in the requested format."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -372,7 +387,7 @@ def _write_output(df, path: Path, fmt: str):
         table = pa.Table.from_pandas(df)
         pq.write_table(table, str(path), compression="zstd")
     elif fmt == "json":
-        df.to_json(path, orient="records", indent=2)
+        path.write_text(_json_records(df))
     else:
         df.to_csv(path, index=False)
 
@@ -384,6 +399,6 @@ def _print_dataframe(df, fmt: str):
     elif fmt == "tsv":
         sys.stdout.write(df.to_csv(index=False, sep="\t"))
     elif fmt == "json":
-        sys.stdout.write(df.to_json(orient="records", indent=2))
+        sys.stdout.write(_json_records(df))
     else:
         sys.stdout.write(df.to_csv(index=False))

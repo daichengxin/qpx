@@ -18,7 +18,10 @@ import pandas as pd
 from scipy import sparse
 
 from qpx._version import __version__
-from qpx.core.files import run_file_stem
+from qpx.core.mudata_expression import _build_differential_adata, _build_expression_adata
+from qpx.core.mudata_obs import UNIT_SEPARATOR, _has_view, _load_run_obs, _load_unit_obs
+from qpx.core.query import _escape_sql_string
+from qpx.core.sql import sql_build
 from qpx.version import QPX_SPEC_VERSION
 
 if TYPE_CHECKING:
@@ -33,45 +36,6 @@ _VALID_MODALITIES = {"precursors", "proteins", "expression", "differential"}
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _pivot_to_sparse(
-    df: pd.DataFrame,
-    row_col: str,
-    col_col: str,
-    value_col: str,
-    row_index: pd.Index,
-    col_index: pd.Index,
-) -> sparse.csr_matrix:
-    """Pivot a long-form DataFrame into a sparse CSR matrix.
-
-    Parameters
-    ----------
-    df : DataFrame
-        Long-form data with at least *row_col*, *col_col*, *value_col*.
-    row_col, col_col, value_col : str
-        Column names for rows, columns, and values.
-    row_index, col_index : pd.Index
-        Pre-built indices that define the matrix shape.
-
-    Returns
-    -------
-    scipy.sparse.csr_matrix
-    """
-    row_pos = row_index.get_indexer(df[row_col])
-    col_pos = col_index.get_indexer(df[col_col])
-
-    # Drop entries that did not match (-1)
-    mask = (row_pos >= 0) & (col_pos >= 0)
-    data = df[value_col].values[mask].astype(np.float32)
-    row_pos = row_pos[mask]
-    col_pos = col_pos[mask]
-
-    mat = sparse.coo_matrix(
-        (data, (row_pos, col_pos)),
-        shape=(len(row_index), len(col_index)),
-    )
-    return mat.tocsr()
 
 
 def _dictionary_positions(column, index: pd.Index) -> np.ndarray:
@@ -108,22 +72,51 @@ def _pivot_arrow_to_sparse(
     row_index: pd.Index,
     col_index: pd.Index,
 ) -> sparse.csr_matrix:
-    """Arrow-native equivalent of :func:`_pivot_to_sparse`.
+    """Pivot long rows into a sparse matrix, summing the rows of one cell.
 
-    Same result, without converting the long table to pandas object columns first.
+    Works on the Arrow columns, without converting the long table to pandas
+    object columns first.
     """
+    matrix, _ = _pivot_arrow_combining_duplicates(table, row_col, col_col, value_col, (row_index, col_index), "sum")
+    return matrix
+
+
+def _pivot_arrow_combining_duplicates(
+    table,
+    row_col: str,
+    col_col: str,
+    value_col: str,
+    axes: tuple[pd.Index, pd.Index],
+    duplicates: str,
+) -> tuple[sparse.csr_matrix, int]:
+    """Pivot like :func:`_pivot_arrow_to_sparse` and count the cells measured twice.
+
+    Several long rows can land in one matrix cell, e.g. a MaxQuant precursor
+    quantified by an MS/MS and a match-between-runs feature in one run. They are
+    combined with *duplicates* (``"sum"`` or ``"mean"``) and the number of such
+    cells is returned, so the caller can report it instead of summing silently.
+    """
+    row_index, col_index = axes
     row_pos = _dictionary_positions(table.column(row_col), row_index)
     col_pos = _dictionary_positions(table.column(col_col), col_index)
 
-    mask = (row_pos >= 0) & (col_pos >= 0)
-    values = table.column(value_col).to_numpy(zero_copy_only=False)
-    data = values[mask].astype(np.float32)
+    values = table.column(value_col).to_numpy(zero_copy_only=False).astype(np.float32)
+    # A cell without a stored value is not measured, so a null quantity stores nothing
+    mask = (row_pos >= 0) & (col_pos >= 0) & ~np.isnan(values)
+    data = values[mask]
+    positions = (row_pos[mask], col_pos[mask])
+    shape = (len(row_index), len(col_index))
 
-    mat = sparse.coo_matrix(
-        (data, (row_pos[mask], col_pos[mask])),
-        shape=(len(row_index), len(col_index)),
-    )
-    return mat.tocsr()
+    # tocsr() sums duplicate coordinates; fewer stored cells than rows means some
+    # cells got more than one value.
+    matrix = sparse.coo_matrix((data, positions), shape=shape).tocsr()
+    if matrix.nnz == len(data):
+        return matrix, 0
+    # Same coordinates, so the counts line up with matrix.data cell for cell.
+    counts = sparse.coo_matrix((np.ones(len(data), dtype=np.float32), positions), shape=shape).tocsr()
+    if duplicates == "mean":
+        matrix.data /= counts.data
+    return matrix, int(np.count_nonzero(counts.data > 1))
 
 
 def _combine_chunks(column):
@@ -166,177 +159,192 @@ def _sorted_unique(table, column: str) -> pd.Index:
 
 # pg is flattened since 1.1 (scalar ``label``), so its label queries read the
 # column directly; feature keeps the intensities list<struct>.
-_LABEL_FIELD_QUERIES: dict[tuple[str, str], str] = {
-    ("channel", "feature"): "SELECT i.channel FROM feature, UNNEST(intensities) AS _t(i) LIMIT 1",
-    ("channel", "pg"): "SELECT label FROM pg WHERE label IS NOT NULL LIMIT 1",
-    ("label", "feature"): "SELECT i.label FROM feature, UNNEST(intensities) AS _t(i) LIMIT 1",
-    ("label", "pg"): "SELECT label FROM pg WHERE label IS NOT NULL LIMIT 1",
+_LABEL_QUERIES: dict[str, str] = {
+    "feature": "SELECT i.label FROM (SELECT UNNEST(intensities) AS i FROM feature) LIMIT 1",
+    "pg": "SELECT label FROM pg WHERE label IS NOT NULL LIMIT 1",
 }
 
-_MULTIPLEXED_QUERIES: dict[tuple[str, str], str] = {
-    ("channel", "feature"): "SELECT COUNT(DISTINCT i.channel) FROM feature, UNNEST(intensities) AS _t(i)",
-    ("channel", "pg"): "SELECT COUNT(DISTINCT label) FROM pg WHERE label IS NOT NULL",
-    ("label", "feature"): "SELECT COUNT(DISTINCT i.label) FROM feature, UNNEST(intensities) AS _t(i)",
-    ("label", "pg"): "SELECT COUNT(DISTINCT label) FROM pg WHERE label IS NOT NULL",
+_MULTIPLEXED_QUERIES: dict[str, str] = {
+    "feature": "SELECT COUNT(DISTINCT i.label) FROM (SELECT UNNEST(intensities) AS i FROM feature)",
+    "pg": "SELECT COUNT(DISTINCT label) FROM pg WHERE label IS NOT NULL",
 }
 
 
-_PRECURSOR_QUERIES: dict[str, str] = {
-    "channel": """
-    SELECT f.run_file_name,
-           f.peptidoform || '|' || CAST(f.charge AS VARCHAR) AS precursor_id,
-           i.intensity
-    FROM feature f, UNNEST(f.intensities) AS _t(i)
-    WHERE i.channel = $1
-    """,
-    "label": """
-    SELECT f.run_file_name,
-           f.peptidoform || '|' || CAST(f.charge AS VARCHAR) AS precursor_id,
-           i.intensity
-    FROM feature f, UNNEST(f.intensities) AS _t(i)
-    WHERE i.label = $1
-    """,
-}
-
-_PRECURSOR_ALL_QUERIES: dict[str, str] = {
-    "channel": """
-    SELECT f.run_file_name,
-           CAST(i.channel AS VARCHAR) AS intensity_label,
-           f.peptidoform || '|' || CAST(f.charge AS VARCHAR) AS precursor_id,
-           i.intensity
-    FROM feature f, UNNEST(f.intensities) AS _t(i)
-    WHERE i.channel IS NOT NULL
-    """,
-    "label": """
-    SELECT f.run_file_name,
-           CAST(i.label AS VARCHAR) AS intensity_label,
-           f.peptidoform || '|' || CAST(f.charge AS VARCHAR) AS precursor_id,
-           i.intensity
-    FROM feature f, UNNEST(f.intensities) AS _t(i)
-    WHERE i.label IS NOT NULL
-    """,
-}
-
-# A protein group's quantification is reported once for a group of runs. Explode
-# grouped_runs so EVERY member run receives the group's intensity, rather than
-# only the first element (the old ``grouped_runs[1]``, which silently dropped all
-# but one run of a genuine multi-run group).
-# Since QPX 1.1 the pg view is flattened: scalar ``label`` / ``intensity`` columns,
-# one row per label, so there is no intensities list to UNNEST. grouped_runs is
-# exploded through ``list_distinct`` so a member run counts once even if a producer
-# repeated it. ID-only rows (null label) are excluded by the label predicate. The
-# ``channel`` and ``label`` keys are identical now (pg carries only ``label``); both
-# are kept so the shared label-field dispatch does not need a pg special-case.
-_PROTEIN_QUERIES: dict[str, str] = {
-    "channel": """
-    SELECT gr AS run_file_name,
-           pg.anchor_protein,
-           pg.intensity AS intensity
-    FROM pg,
-         UNNEST(list_distinct(pg.grouped_runs)) AS _g(gr)
-    WHERE pg.label = $1
-    """,
-    "label": """
-    SELECT gr AS run_file_name,
-           pg.anchor_protein,
-           pg.intensity AS intensity
-    FROM pg,
-         UNNEST(list_distinct(pg.grouped_runs)) AS _g(gr)
-    WHERE pg.label = $1
-    """,
-}
-
-_PROTEIN_ALL_QUERIES: dict[str, str] = {
-    "channel": """
-    SELECT gr AS run_file_name,
-           CAST(pg.label AS VARCHAR) AS intensity_label,
-           pg.anchor_protein,
-           pg.intensity AS intensity
-    FROM pg,
-         UNNEST(list_distinct(pg.grouped_runs)) AS _g(gr)
-    WHERE pg.label IS NOT NULL
-    """,
-    "label": """
-    SELECT gr AS run_file_name,
-           CAST(pg.label AS VARCHAR) AS intensity_label,
-           pg.anchor_protein,
-           pg.intensity AS intensity
-    FROM pg,
-         UNNEST(list_distinct(pg.grouped_runs)) AS _g(gr)
-    WHERE pg.label IS NOT NULL
-    """,
-}
-
-
-_TYPEOF_QUERIES: dict[str, str] = {
-    "feature": "SELECT typeof(intensities) FROM feature LIMIT 1",
-    "pg": "SELECT typeof(label) FROM pg LIMIT 1",
-}
-
-
-def _detect_label_field(engine: DuckDBEngine, table: str = "feature") -> str:
-    """Return ``"channel"`` or ``"label"`` by inspecting the intensities struct type."""
-    try:
-        row = engine.execute(_TYPEOF_QUERIES[table]).fetchone()
-        if row:
-            type_str = row[0].lower()
-            if "channel" in type_str and "label" not in type_str:
-                return "channel"
-        return "label"
-    except Exception:
-        logger.debug("Could not detect label field from %s; defaulting to 'label'", table)
-        return "label"
-
-
-def _detect_intensity_label(engine: DuckDBEngine, table: str = "feature") -> str:
-    """Auto-detect the first intensity label from the given table."""
-    label_field = _detect_label_field(engine, table)
-
-    query = _LABEL_FIELD_QUERIES.get((label_field, table))
-    if query is None:
-        raise ValueError(f"Invalid label_field={label_field!r} or table={table!r}")
-    try:
-        row = engine.execute(query).fetchone()
-    except Exception as exc:
-        raise ValueError(f"Failed to read intensity labels from {table}: {exc}") from exc
-    if row is None:
-        raise ValueError(f"No intensity labels found in {table}")
-    return row[0]
-
-
-def _prepare_observations(
-    df: pd.DataFrame,
-    intensity_label: str | None,
-) -> tuple[pd.DataFrame, str, pd.Index, pd.DataFrame]:
-    """Create matrix row IDs and their run/label lookup keys."""
-    if intensity_label is None:
-        df = df.copy()
-        df["observation_id"] = df["run_file_name"].astype(str) + "|" + df["intensity_label"].astype(str)
-        obs_index = pd.Index(sorted(df["observation_id"].unique()), name="observation_id")
-        keys = (
-            df[["observation_id", "run_file_name", "intensity_label"]]
-            .drop_duplicates(subset="observation_id", keep="first")
-            .set_index("observation_id")
-            .reindex(obs_index)
-        )
-        return df, "observation_id", obs_index, keys
-
-    obs_index = pd.Index(sorted(df["run_file_name"].unique()), name="run_file_name")
-    keys = pd.DataFrame(
-        {
-            "run_file_name": obs_index,
-            "intensity_label": str(intensity_label),
-        },
-        index=obs_index,
+# Long rows of the precursors modality. Entries without a quantity are left out,
+# so an absent cell is not quantified; several rows of one cell (the features of
+# one precursor in one run and label) are combined as ``duplicates`` says.
+# $label selects one label or every label, and $decoy_filter leaves decoys out
+# unless they are asked for.
+# UNNEST stays in the select list: a filter on a lateral CROSS JOIN UNNEST runs ~30x slower.
+_PRECURSOR_QUERY = """
+    SELECT run_file_name, CAST(i.label AS VARCHAR) AS intensity_label, precursor_id, i.intensity
+    FROM (
+        SELECT f.run_file_name,
+               f.peptidoform || '|' || CAST(f.charge AS VARCHAR) AS precursor_id,
+               UNNEST(f.intensities) AS i
+        FROM feature f
+        WHERE $decoy_filter
     )
-    return df, "run_file_name", obs_index, keys
+    WHERE i.intensity IS NOT NULL AND $label
+    """
+
+# One row per additional intensity (normalized, LFQ, iBAQ), which become layers.
+_PRECURSOR_LAYER_QUERY = """
+    SELECT run_file_name, CAST(a.label AS VARCHAR) AS intensity_label, precursor_id,
+           x.intensity_name, x.intensity_value AS intensity
+    FROM (
+        SELECT run_file_name, precursor_id, a, UNNEST(a.intensities) AS x
+        FROM (
+            SELECT f.run_file_name,
+                   f.peptidoform || '|' || CAST(f.charge AS VARCHAR) AS precursor_id,
+                   UNNEST(f.additional_intensities) AS a
+            FROM feature f
+            WHERE $decoy_filter
+        )
+    )
+    WHERE x.intensity_value IS NOT NULL AND $label
+    """
+
+_PRECURSOR_IMPUTED_QUERY = """
+    SELECT run_file_name, intensity_label, precursor_id, 1.0::FLOAT AS intensity
+    FROM (
+        SELECT f.run_file_name,
+               f.peptidoform || '|' || CAST(f.charge AS VARCHAR) AS precursor_id,
+               UNNEST(f.imputed_labels) AS intensity_label
+        FROM feature f
+        WHERE $decoy_filter
+    )
+    WHERE $label
+    """
+
+# A protein group is quantified once per quantification unit -- the grouped_runs
+# set of fractions aggregated together -- and label (docs/spec/data-model.md), so
+# the unit is the observation, named by its distinct member runs (sorted, joined
+# by UNIT_SEPARATOR; a single-run unit keeps its run_file_name). Exploding
+# grouped_runs instead gave every fraction an observation holding a copy of the
+# unit's value, which multiplied any sum over observations by the fraction count.
+# Variables are groups keyed by their sorted membership, since two groups can be
+# led by the same protein. The pg view is flattened: one row per label, scalar
+# label and intensity. Rows without grouped_runs (empty or null) belong to no unit.
+_UNIT_SQL = f"array_to_string(list_sort(list_distinct(p.grouped_runs)), '{UNIT_SEPARATOR}')"
+_GROUP_SQL = "array_to_string(list_sort(p.pg_accessions), ';')"
+_PG_ROWS_SQL = "$decoy_filter AND len(p.grouped_runs) > 0 AND $label"
+
+_PROTEIN_QUERY = f"""
+    SELECT {_UNIT_SQL} AS grouped_runs,
+           CAST(p.label AS VARCHAR) AS intensity_label,
+           {_GROUP_SQL} AS protein_group,
+           p.intensity
+    FROM pg p
+    WHERE p.intensity IS NOT NULL AND {_PG_ROWS_SQL}
+    """
+
+_PROTEIN_IMPUTED_QUERY = f"""
+    SELECT {_UNIT_SQL} AS grouped_runs,
+           CAST(p.label AS VARCHAR) AS intensity_label,
+           {_GROUP_SQL} AS protein_group,
+           1.0::FLOAT AS intensity
+    FROM pg p
+    WHERE p.is_imputed AND {_PG_ROWS_SQL}
+    """
+
+_PROTEIN_LAYER_QUERY = f"""
+    SELECT grouped_runs, intensity_label, protein_group, x.intensity_name, x.intensity_value AS intensity
+    FROM (
+        SELECT grouped_runs, intensity_label, protein_group, UNNEST(a.intensities) AS x
+        FROM (
+            SELECT {_UNIT_SQL} AS grouped_runs,
+                   CAST(p.label AS VARCHAR) AS intensity_label,
+                   {_GROUP_SQL} AS protein_group,
+                   UNNEST(p.additional_intensities) AS a
+            FROM pg p
+            WHERE {_PG_ROWS_SQL}
+        )
+        WHERE a.label = intensity_label
+    )
+    WHERE x.intensity_value IS NOT NULL
+    """
+
+_PROTEIN_VAR_QUERY = sql_build(
+    """
+    SELECT $group AS protein_group,
+           min(p.anchor_protein) AS anchor_protein,
+           min(p.gg_names[1]) AS gene_name
+    FROM pg p
+    GROUP BY ALL
+    """,
+    group=_GROUP_SQL,
+)
+
+# Decoys are left out unless asked for: pg.md requires consumers to filter them,
+# and a MuData matrix has no row-level flag a consumer could filter on.
+_DECOY_FILTERS = {
+    "feature": "f.is_decoy IS NOT TRUE",
+    "pg": "p.is_decoy IS NOT TRUE",
+}
+
+_DECOY_VAR_QUERIES = {
+    "feature": """
+        SELECT f.peptidoform || '|' || CAST(f.charge AS VARCHAR) AS name, bool_or(f.is_decoy) AS is_decoy
+        FROM feature f GROUP BY 1""",
+    "pg": f"SELECT {_GROUP_SQL} AS name, bool_or(p.is_decoy) AS is_decoy FROM pg p GROUP BY 1",
+}
+
+_DUPLICATE_AGGREGATIONS = ("sum", "mean")
+
+
+def _label_condition(column: str, intensity_label: str | None) -> str:
+    """SQL predicate selecting *intensity_label* in *column*, or every label when it is None."""
+    if intensity_label is None:
+        return f"{column} IS NOT NULL"
+    return f"{column} = '{_escape_sql_string(intensity_label)}'"
+
+
+def _query_arrow(engine: DuckDBEngine, query: str, label_column: str, intensity_label: str | None, decoy_filter: str):
+    """Run one of the modality queries for the selected labels as an Arrow table."""
+    sql = sql_build(query, label=_label_condition(label_column, intensity_label), decoy_filter=decoy_filter)
+    return engine.connection.sql(sql).to_arrow_table()
+
+
+def _decoy_filter(table: str, include_decoys: bool) -> str:
+    """SQL predicate on *table*'s rows: every row, or targets only."""
+    return "TRUE" if include_decoys else _DECOY_FILTERS[table]
+
+
+def _detect_intensity_label(engine: DuckDBEngine, table: str = "feature") -> str | None:
+    """Return the first intensity label of the given table, or None when it has none."""
+    rows = engine.execute(_LABEL_QUERIES[table]).fetchall()
+    return rows[0][0] if rows else None
+
+
+def _with_observation_id(table, key_col: str):
+    """Append ``observation_id`` (``<key>|<label>``) to an Arrow table of every label."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    keys = _combine_chunks(table.column(key_col))
+    labels = _combine_chunks(table.column("intensity_label"))
+    observation_id = pc.binary_join_element_wise(
+        pc.cast(keys, pa.large_string()),
+        pc.cast(labels, pa.large_string()),
+        pa.scalar("|", pa.large_string()),
+    )
+    return table.append_column("observation_id", observation_id)
+
+
+def _observation_rows(table, intensity_label: str | None, key_col: str):
+    """Return *table* and its observation column: *key_col*, or ``observation_id`` over every label."""
+    if intensity_label is None:
+        return _with_observation_id(table, key_col), "observation_id"
+    return table, key_col
 
 
 def _prepare_observations_arrow(
     table,
     intensity_label: str | None,
+    key_col: str = "run_file_name",
 ):
-    """Arrow-native :func:`_prepare_observations`.
+    """Create matrix row IDs and their *key_col* (run or unit) / label lookup keys.
 
     Returns ``(table, row_col, obs_index, observation_keys)``. When every label is
     requested the ``observation_id`` column is appended to the Arrow table rather
@@ -344,24 +352,14 @@ def _prepare_observations_arrow(
     concatenated two object columns for every row, which on a large experiment is
     hundreds of millions of throwaway Python strings.
     """
-    import pyarrow as pa
-    import pyarrow.compute as pc
-
+    table, row_col = _observation_rows(table, intensity_label, key_col)
     if intensity_label is None:
-        runs = _combine_chunks(table.column("run_file_name"))
-        labels = _combine_chunks(table.column("intensity_label"))
-        observation_id = pc.binary_join_element_wise(
-            pc.cast(runs, pa.large_string()),
-            pc.cast(labels, pa.large_string()),
-            pa.scalar("|", pa.large_string()),
-        )
-        table = table.append_column("observation_id", observation_id)
         obs_index = _sorted_unique(table, "observation_id")
         # Reduce to one row per observation in Arrow *before* touching pandas -
         # the distinct set is the number of run/label pairs, not the row count.
         distinct = (
-            table.select(["observation_id", "run_file_name", "intensity_label"])
-            .group_by(["observation_id", "run_file_name", "intensity_label"])
+            table.select(["observation_id", key_col, "intensity_label"])
+            .group_by(["observation_id", key_col, "intensity_label"])
             .aggregate([])
         )
         pairs = (
@@ -370,101 +368,17 @@ def _prepare_observations_arrow(
             .set_index("observation_id")
             .reindex(obs_index)
         )
-        return table, "observation_id", obs_index, pairs
+        return table, row_col, obs_index, pairs
 
-    obs_index = _sorted_unique(table, "run_file_name")
+    obs_index = _sorted_unique(table, key_col)
     keys = pd.DataFrame(
         {
-            "run_file_name": obs_index,
+            key_col: obs_index,
             "intensity_label": str(intensity_label),
         },
         index=obs_index,
     )
-    return table, "run_file_name", obs_index, keys
-
-
-def _load_run_obs(
-    engine: DuckDBEngine,
-    observation_keys: pd.DataFrame,
-    all_labels: bool,
-) -> pd.DataFrame:
-    """Load run/sample metadata for matrix observations."""
-    try:
-        df = engine.execute(
-            """
-            SELECT r.run_file_name,
-                   r.run_accession,
-                   rs.sample_accession,
-                   rs.label,
-                   rs.biological_replicate,
-                   rs.technical_replicate,
-                   r.fraction,
-                   r.instrument
-            FROM run r, UNNEST(r.samples) AS _t(rs)
-            """
-        ).fetchdf()
-    except Exception:
-        if all_labels:
-            return observation_keys.copy()
-        return pd.DataFrame(index=observation_keys.index)
-
-    if df.empty:
-        if all_labels:
-            return observation_keys.copy()
-        return pd.DataFrame(index=observation_keys.index)
-
-    exact: dict[tuple[str, str], dict] = {}
-    stem_exact: dict[tuple[str, str], dict] = {}
-    first_by_run: dict[str, dict] = {}
-    first_by_stem: dict[str, dict] = {}
-    labels_by_run: dict[str, set[str]] = {}
-    labels_by_stem: dict[str, set[str]] = {}
-    for record in df.to_dict("records"):
-        run_name = str(record["run_file_name"])
-        stem = run_file_stem(run_name)
-        label = str(record["label"])
-        exact.setdefault((run_name, label), record)
-        stem_exact.setdefault((stem, label), record)
-        first_by_run.setdefault(run_name, record)
-        first_by_stem.setdefault(stem, record)
-        labels_by_run.setdefault(run_name, set()).add(label)
-        labels_by_stem.setdefault(stem, set()).add(label)
-
-    rows: list[dict] = []
-    for _, key in observation_keys.iterrows():
-        run_name = str(key["run_file_name"])
-        stem = run_file_stem(run_name)
-        label = str(key["intensity_label"])
-        record = exact.get((run_name, label))
-        if record is None:
-            record = stem_exact.get((stem, label))
-        # Fall back to the run's sole sample when the intensity label does not
-        # match any SDRF sample label. This is the label-free case (intensity
-        # label "LFQ" vs sample label "label free sample"), detected by the run
-        # carrying at most one distinct SDRF label. For multiplexed runs (more
-        # than one distinct label / channel) we never guess, so each channel
-        # keeps its own real sample_accession.
-        if record is None and len(labels_by_run.get(run_name, ())) <= 1:
-            record = first_by_run.get(run_name)
-        if record is None and len(labels_by_stem.get(stem, ())) <= 1:
-            record = first_by_stem.get(stem)
-
-        values = dict(record) if record is not None else {}
-        values.pop("run_file_name", None)
-        if all_labels:
-            values = {
-                "run_file_name": run_name,
-                "intensity_label": label,
-                **values,
-            }
-        rows.append(values)
-
-    obs = pd.DataFrame(rows, index=observation_keys.index)
-
-    # Fill remaining NaN in string columns to avoid h5py serialization errors
-    str_cols = obs.select_dtypes(include=["object"]).columns
-    obs[str_cols] = obs[str_cols].fillna("")
-    return obs
+    return table, row_col, obs_index, keys
 
 
 def _attach_uns_metadata(engine: DuckDBEngine, mdata) -> None:
@@ -495,89 +409,134 @@ def _attach_uns_metadata(engine: DuckDBEngine, mdata) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _pivot_modality(name: str, table, row_col: str, var_col: str, axes, duplicates: str):
+    """Pivot a modality's intensities and report cells that received several values."""
+    matrix, n_cells = _pivot_arrow_combining_duplicates(table, row_col, var_col, "intensity", axes, duplicates)
+    if n_cells:
+        logger.warning(
+            "MuData %s: %d cells received more than one intensity (several features or groups for one "
+            "observation); combined with %r. Pass duplicates= to choose.",
+            name,
+            n_cells,
+            duplicates,
+        )
+    return matrix, {"aggregation": duplicates, "cells": n_cells}
+
+
+def _decoy_flags(engine: DuckDBEngine, table: str, names: pd.Index) -> np.ndarray:
+    """Return ``is_decoy`` for each var name (precursor id or anchor protein)."""
+    flags = engine.execute(_DECOY_VAR_QUERIES[table]).fetchdf().set_index("name")["is_decoy"]
+    return flags.reindex(names).fillna(False).astype(bool).to_numpy()
+
+
+def _additional_layers(table, intensity_label: str | None, key_col: str, var_col: str, axes, duplicates: str):
+    """One layer per additional intensity name, on the observations and variables of X."""
+    import pyarrow.compute as pc
+
+    table, row_col = _observation_rows(table, intensity_label, key_col)
+    layers = {}
+    for name in sorted(table.column("intensity_name").unique().to_pylist()):
+        rows = table.filter(pc.field("intensity_name") == name)
+        layers[name], _ = _pivot_arrow_combining_duplicates(rows, row_col, var_col, "intensity", axes, duplicates)
+    return layers
+
+
+def _imputed_mask_layer(table, intensity_label: str | None, key_col: str, var_col: str, axes):
+    """The ``imputed_mask`` layer, 1 in the cells the tool imputed; empty when none are."""
+    if table.num_rows == 0:
+        return {}
+    table, row_col = _observation_rows(table, intensity_label, key_col)
+    # Summed cells stack the flags of the rows behind them.
+    return {"imputed_mask": _pivot_arrow_to_sparse(table, row_col, var_col, "intensity", *axes).sign()}
+
+
 def _build_precursor_adata(
     engine: DuckDBEngine,
     intensity_label: str | None,
-    label_field: str = "label",
+    include_decoys: bool = False,
+    duplicates: str = "sum",
 ):
     """Build AnnData from feature.parquet.
 
     obs = runs (one label) or run/label pairs (all labels),
-    var = peptidoform|charge, X = sparse intensity matrix.
+    var = peptidoform|charge (with is_decoy when decoys are included),
+    X = sparse intensity matrix, layers = the additional intensities by name.
     """
     import anndata as ad
 
-    if intensity_label is None:
-        table = engine.execute(_PRECURSOR_ALL_QUERIES[label_field]).fetch_arrow_table()
-    else:
-        table = engine.execute(_PRECURSOR_QUERIES[label_field], [intensity_label]).fetch_arrow_table()
-
+    decoys = _decoy_filter("feature", include_decoys)
+    table = _query_arrow(engine, _PRECURSOR_QUERY, "i.label", intensity_label, decoys)
     if table.num_rows == 0:
         return ad.AnnData()
 
     table, row_col, observations, observation_keys = _prepare_observations_arrow(table, intensity_label)
     precursors = _sorted_unique(table, "precursor_id")
+    axes = (observations, precursors)
 
-    intensity_matrix = _pivot_arrow_to_sparse(table, row_col, "precursor_id", "intensity", observations, precursors)
+    intensity_matrix, duplicate_info = _pivot_modality("precursors", table, row_col, "precursor_id", axes, duplicates)
+    layer_rows = _query_arrow(engine, _PRECURSOR_LAYER_QUERY, "a.label", intensity_label, decoys)
+    layers = _additional_layers(layer_rows, intensity_label, "run_file_name", "precursor_id", axes, duplicates)
+    if "imputed_labels" in engine.view_columns("feature"):
+        imputed = _query_arrow(engine, _PRECURSOR_IMPUTED_QUERY, "intensity_label", intensity_label, decoys)
+        layers |= _imputed_mask_layer(imputed, intensity_label, "run_file_name", "precursor_id", axes)
 
     obs = _load_run_obs(engine, observation_keys, all_labels=intensity_label is None)
     var = pd.DataFrame(index=precursors)
+    if include_decoys:
+        var["is_decoy"] = _decoy_flags(engine, "feature", precursors)
 
-    return ad.AnnData(X=intensity_matrix, obs=obs, var=var)
+    return ad.AnnData(X=intensity_matrix, obs=obs, var=var, layers=layers, uns={"qpx_duplicates": duplicate_info})
 
 
 def _build_protein_adata(
     engine: DuckDBEngine,
     intensity_label: str | None,
-    label_field: str = "label",
+    include_decoys: bool = False,
+    duplicates: str = "sum",
 ):
     """Build AnnData from pg.parquet.
 
-    obs = runs (one label) or run/label pairs (all labels),
-    var = anchor_protein, X = sparse intensity matrix.
-    var includes gene_name column.
+    obs = quantification units (one label) or unit/label pairs (all labels);
+    var = protein groups (sorted ``pg_accessions`` joined by ``;``) with
+    ``anchor_protein`` and ``gene_name`` (and ``is_decoy`` when decoys are
+    included); X = sparse intensity matrix; layers = the additional intensities
+    by name.
     """
     import anndata as ad
 
-    if intensity_label is None:
-        table = engine.execute(_PROTEIN_ALL_QUERIES[label_field]).fetch_arrow_table()
-    else:
-        table = engine.execute(_PROTEIN_QUERIES[label_field], [intensity_label]).fetch_arrow_table()
-
+    decoys = _decoy_filter("pg", include_decoys)
+    table = _query_arrow(engine, _PROTEIN_QUERY, "p.label", intensity_label, decoys)
     if table.num_rows == 0:
         return ad.AnnData()
 
-    table, row_col, observations, observation_keys = _prepare_observations_arrow(table, intensity_label)
-    proteins = _sorted_unique(table, "anchor_protein")
+    table, row_col, observations, observation_keys = _prepare_observations_arrow(table, intensity_label, key_col="grouped_runs")
+    groups = _sorted_unique(table, "protein_group")
+    axes = (observations, groups)
 
-    intensity_matrix = _pivot_arrow_to_sparse(table, row_col, "anchor_protein", "intensity", observations, proteins)
+    intensity_matrix, duplicate_info = _pivot_modality("proteins", table, row_col, "protein_group", axes, duplicates)
+    layer_rows = _query_arrow(engine, _PROTEIN_LAYER_QUERY, "p.label", intensity_label, decoys)
+    layers = _additional_layers(layer_rows, intensity_label, "grouped_runs", "protein_group", axes, duplicates)
+    if "is_imputed" in engine.view_columns("pg"):
+        imputed = _query_arrow(engine, _PROTEIN_IMPUTED_QUERY, "p.label", intensity_label, decoys)
+        layers |= _imputed_mask_layer(imputed, intensity_label, "grouped_runs", "protein_group", axes)
 
-    obs = _load_run_obs(engine, observation_keys, all_labels=intensity_label is None)
-
-    # Gene names
-    gene_sql = """
-    SELECT DISTINCT pg.anchor_protein,
-           pg.gg_names[1] AS gene_name
-    FROM pg
-    """
-    gene_df = engine.execute(gene_sql).fetchdf()
-    gene_df = gene_df.drop_duplicates(subset="anchor_protein", keep="first")
-    gene_df = gene_df.set_index("anchor_protein").reindex(proteins)
+    obs = _load_unit_obs(engine, observation_keys, all_labels=intensity_label is None)
 
     # A missing gene must still serialise as a string. When every protein lacks a
     # gene the column comes back float64 (all NaN) and h5py refuses to write var
     # ("Can't implicitly convert non-string objects to strings"). That is the norm
     # for TMT datasets whose consensusXML carries no GN= descriptions, so gg_names
     # is NULL on every row. Same reason _load_run_obs fills its string columns.
-    gene_names = gene_df["gene_name"].fillna("").astype(str)
+    var = engine.execute(_PROTEIN_VAR_QUERY).fetchdf().set_index("protein_group").reindex(groups)
+    var = var.fillna("").astype(str)
+    if include_decoys:
+        var["is_decoy"] = _decoy_flags(engine, "pg", groups)
 
-    var = pd.DataFrame({"gene_name": gene_names.values}, index=proteins)
-
-    return ad.AnnData(X=intensity_matrix, obs=obs, var=var)
+    return ad.AnnData(X=intensity_matrix, obs=obs, var=var, layers=layers, uns={"qpx_duplicates": duplicate_info})
 
 
 def _build_feature_mapping(engine: DuckDBEngine, mdata) -> sparse.csr_matrix:
-    """Build boolean sparse adjacency linking precursor IDs to protein IDs.
+    """Build boolean sparse adjacency linking precursor IDs to protein groups.
 
     Returns a symmetric CSR matrix of shape (N, N) where N is ``mdata.n_vars``
     — the total number of var_names across **all** modalities present, in their
@@ -586,7 +545,8 @@ def _build_feature_mapping(engine: DuckDBEngine, mdata) -> sparse.csr_matrix:
     precursor and protein blocks are positioned by their per-modality offset on
     the global var axis (not by a global name lookup), so a protein accession
     that also appears as an expression var is never mislocated. Non-zero entries
-    indicate a precursor-protein relationship.
+    indicate that a feature of the precursor belongs to the group
+    (``feature.pg_accessions``).
     """
     if "precursors" not in mdata.mod or "proteins" not in mdata.mod:
         raise ValueError("Both 'precursors' and 'proteins' modalities are required for feature mapping.")
@@ -608,7 +568,7 @@ def _build_feature_mapping(engine: DuckDBEngine, mdata) -> sparse.csr_matrix:
     sql = """
     SELECT DISTINCT
            f.peptidoform || '|' || CAST(f.charge AS VARCHAR) AS precursor_id,
-           f.anchor_protein
+           array_to_string(list_sort(list_transform(f.pg_accessions, lambda x: x.accession)), ';') AS protein_group
     FROM feature f
     """
     df = engine.execute(sql).fetchdf()
@@ -617,7 +577,7 @@ def _build_feature_mapping(engine: DuckDBEngine, mdata) -> sparse.csr_matrix:
         return sparse.csr_matrix((n, n), dtype=bool)
 
     precursor_local = precursor_names.get_indexer(df["precursor_id"])
-    protein_local = protein_names.get_indexer(df["anchor_protein"])
+    protein_local = protein_names.get_indexer(df["protein_group"])
 
     mask = (precursor_local >= 0) & (protein_local >= 0)
     precursor_pos = precursor_local[mask] + offsets["precursors"]
@@ -629,94 +589,6 @@ def _build_feature_mapping(engine: DuckDBEngine, mdata) -> sparse.csr_matrix:
 
     mat = sparse.coo_matrix((data, (rows, cols)), shape=(n, n))
     return mat.tocsr()
-
-
-def _build_expression_adata(ds_path: Path, file_prefix: str | None = None):
-    """Auto-detect and load ``.pe.h5ad`` or ``.pe.zarr``.
-
-    Returns None if not found.
-    """
-    import anndata as ad
-
-    # Try h5ad first
-    h5ad_pattern = f"{file_prefix}.pe.h5ad" if file_prefix else "*.pe.h5ad"
-    candidates = list(ds_path.glob(h5ad_pattern))
-    if candidates:
-        return ad.read_h5ad(candidates[0])
-
-    # Try zarr
-    zarr_pattern = f"{file_prefix}.pe.zarr" if file_prefix else "*.pe.zarr"
-    candidates = list(ds_path.glob(zarr_pattern))
-    if candidates:
-        return ad.read_zarr(candidates[0])
-
-    return None
-
-
-def _build_differential_adata(ds_path: Path, file_prefix: str | None = None):
-    """Auto-detect and load ``.de.h5ad`` or ``.de.zarr``.
-
-    Restructures ``uns["de_results"]`` into matrix form:
-    obs = contrasts, var = proteins, X = log2FC,
-    layers = {pvals_adj, scores, pvals, se}.
-
-    Returns None if not found.
-    """
-    import anndata as ad
-
-    # Try h5ad first
-    h5ad_pattern = f"{file_prefix}.de.h5ad" if file_prefix else "*.de.h5ad"
-    candidates = list(ds_path.glob(h5ad_pattern))
-    if not candidates:
-        zarr_pattern = f"{file_prefix}.de.zarr" if file_prefix else "*.de.zarr"
-        candidates = list(ds_path.glob(zarr_pattern))
-        if not candidates:
-            return None
-        adata = ad.read_zarr(candidates[0])
-    else:
-        adata = ad.read_h5ad(candidates[0])
-
-    # If it has de_results in uns, restructure into matrix form
-    if "de_results" in adata.uns:
-        de = adata.uns["de_results"]
-        if isinstance(de, pd.DataFrame) and not de.empty:
-            return _reshape_de_results(de)
-
-    # Already in matrix form or no de_results — return as-is
-    return adata
-
-
-def _reshape_de_results(de: pd.DataFrame):
-    """Reshape long-form DE results into AnnData matrix.
-
-    Expects columns: contrast, protein, log2FC and optionally
-    pvals_adj, scores, pvals, se.
-    """
-    import anndata as ad
-
-    # Identify contrast and protein columns
-    contrast_col = "contrast" if "contrast" in de.columns else de.columns[0]
-    protein_col = "protein" if "protein" in de.columns else de.columns[1]
-
-    contrasts = pd.Index(sorted(de[contrast_col].unique()), name="contrast")
-    proteins = pd.Index(sorted(de[protein_col].unique()), name="protein")
-
-    if "log2FC" not in de.columns:
-        raise ValueError(f"DE results missing required 'log2FC' column. Found columns: {list(de.columns)}")
-
-    X = _pivot_to_sparse(de, contrast_col, protein_col, "log2FC", contrasts, proteins)
-
-    layers = {}
-    for col in ("pvals_adj", "scores", "pvals", "se"):
-        if col in de.columns:
-            layers[col] = _pivot_to_sparse(de, contrast_col, protein_col, col, contrasts, proteins)
-
-    return ad.AnnData(
-        X=X,
-        obs=pd.DataFrame(index=contrasts),
-        var=pd.DataFrame(index=proteins),
-        layers=layers,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -750,29 +622,20 @@ def _try_build_modality(name: str, builder, mod: dict, failures: dict[str, str] 
             failures[name] = f"{type(exc).__name__}: {exc}"
 
 
-def _is_multiplexed(engine: DuckDBEngine, table: str, label_field: str) -> bool:
+def _is_multiplexed(engine: DuckDBEngine, table: str) -> bool:
     """Return True when *table* carries more than one distinct intensity label.
 
     Multiplexed data (isobaric TMT/iTRAQ, plexDIA) has many channel labels per
     run; label-free has a single label ("LFQ"). Detection drives whether obs is
     expanded over run x channel or kept at the run level.
     """
-    query = _MULTIPLEXED_QUERIES.get((label_field, table))
-    if query is None:
-        return False
-    try:
-        row = engine.execute(query).fetchone()
-    except Exception:
-        return False
-    return bool(row) and row[0] is not None and row[0] > 1
+    return engine.execute(_MULTIPLEXED_QUERIES[table]).fetchall()[0][0] > 1
 
 
 def _select_intensity_labels(
     engine: DuckDBEngine,
     intensity_label: str | None,
     all_intensity_labels: bool,
-    feat_label_field: str,
-    pg_label_field: str,
 ) -> tuple[str | None, str | None]:
     """Select feature/PG labels while preserving their table-specific defaults.
 
@@ -788,23 +651,38 @@ def _select_intensity_labels(
     if intensity_label is not None:
         return intensity_label, intensity_label
 
-    if _is_multiplexed(engine, "feature", feat_label_field):
-        feature_label = None
-    else:
-        try:
-            feature_label = _detect_intensity_label(engine, "feature")
-        except ValueError:
-            # No detectable feature label (e.g. a proteins-only build): fall back
-            # to expansion rather than aborting the whole MuData assembly.
-            feature_label = None
-    if _is_multiplexed(engine, "pg", pg_label_field):
-        protein_label = None
-    else:
-        try:
-            protein_label = _detect_intensity_label(engine, "pg")
-        except ValueError:
-            protein_label = feature_label
+    # Without a feature label (e.g. a proteins-only build) the precursors expand
+    # over every label rather than aborting the whole MuData assembly.
+    feature_label = None
+    if _has_view(engine, "feature") and not _is_multiplexed(engine, "feature"):
+        feature_label = _detect_intensity_label(engine, "feature")
+    protein_label = feature_label
+    if _has_view(engine, "pg"):
+        if _is_multiplexed(engine, "pg"):
+            protein_label = None
+        else:
+            detected = _detect_intensity_label(engine, "pg")
+            protein_label = feature_label if detected is None else detected
     return feature_label, protein_label
+
+
+def _requested_modalities(dataset: Dataset, modalities: list[str] | None) -> set[str]:
+    """Validate *modalities*, defaulting to every available one."""
+    if modalities is None:
+        return _available_quant_modalities(dataset) | {"expression", "differential"}
+    unknown = set(modalities) - _VALID_MODALITIES
+    if unknown:
+        raise ValueError(f"Unknown modalities: {unknown}. Valid: {sorted(_VALID_MODALITIES)}")
+    return set(modalities)
+
+
+def _fill_string_nans(mdata) -> None:
+    """Replace NaN in object columns, which h5py cannot write in vlen-string arrays."""
+    for adata in mdata.mod.values():
+        for frame in (adata.obs, adata.var):
+            str_cols = frame.select_dtypes(include=["object"]).columns
+            if len(str_cols):
+                frame[str_cols] = frame[str_cols].fillna("")
 
 
 def build_mudata(
@@ -812,6 +690,8 @@ def build_mudata(
     intensity_label: str | None = None,
     modalities: list[str] | None = None,
     all_intensity_labels: bool = False,
+    include_decoys: bool = False,
+    duplicates: str = "sum",
 ):
     """Assemble QPX dataset into a MuData object.
 
@@ -822,45 +702,48 @@ def build_mudata(
     intensity_label : str, optional
         Intensity label to extract (e.g. "TMT126").  When omitted, label-free
         data auto-detects its single label, while multiplexed (isobaric/plexDIA)
-        data expands over every channel as ``run|label`` observations.
+        data expands over every channel as ``run|label`` (precursors) and
+        ``grouped_runs|label`` (proteins) observations.
     modalities : list of str, optional
         Which modalities to include.  Valid values:
         ``"precursors"``, ``"proteins"``, ``"expression"``, ``"differential"``.
         Defaults to all available.
     all_intensity_labels : bool
-        Force every intensity label into a separate ``run|label`` observation.
-        Defaults to False: label-free data then stays run-level, while
-        multiplexed data still auto-expands over its channels (so isobaric/
-        plexDIA never collapses to a single channel).
+        Force every intensity label into a separate ``run|label`` (precursors)
+        or ``grouped_runs|label`` (proteins) observation; obs then carries the
+        ``run_file_name`` or ``grouped_runs`` and ``intensity_label`` columns.
+        Defaults to False: label-free data then keeps one observation per run
+        (per unit for proteins), while multiplexed data still auto-expands over
+        its channels (so isobaric/plexDIA never collapses to a single channel).
+    include_decoys : bool
+        Keep decoy precursors and protein groups, flagged in ``var["is_decoy"]``.
+        Defaults to False: decoys are left out of both matrices.
+    duplicates : {"sum", "mean"}
+        How to combine several intensities that land in one cell, such as two
+        features of one precursor in one run. The count of such cells is
+        stored in each modality's ``uns["qpx_duplicates"]`` and logged.
 
     Returns
     -------
     mudata.MuData
+        ``proteins`` observations are quantification units (one ``grouped_runs``
+        set, per label when expanded), named by their member runs joined by
+        ``;``; a single-run unit keeps its run name.
     """
     import mudata as mu
 
+    if duplicates not in _DUPLICATE_AGGREGATIONS:
+        raise ValueError(f"duplicates must be one of {_DUPLICATE_AGGREGATIONS}, got {duplicates!r}")
     engine = dataset._engine
     ds_path = Path(dataset.path)
-    file_prefix = getattr(dataset, "_file_prefix", None)
-
-    if modalities is not None:
-        unknown = set(modalities) - _VALID_MODALITIES
-        if unknown:
-            raise ValueError(f"Unknown modalities: {unknown}. Valid: {sorted(_VALID_MODALITIES)}")
-        requested = set(modalities)
-    else:
-        requested = _available_quant_modalities(dataset) | {"expression", "differential"}
-
-    feat_label_field = _detect_label_field(engine, "feature")
-    pg_label_field = _detect_label_field(engine, "pg")
-    feat_intensity, pg_intensity = _select_intensity_labels(
-        engine, intensity_label, all_intensity_labels, feat_label_field, pg_label_field
-    )
+    file_prefix = dataset.file_prefix
+    requested = _requested_modalities(dataset, modalities)
+    feat_intensity, pg_intensity = _select_intensity_labels(engine, intensity_label, all_intensity_labels)
 
     mod: dict = {}
     builders = {
-        "precursors": lambda: _build_precursor_adata(engine, feat_intensity, feat_label_field),
-        "proteins": lambda: _build_protein_adata(engine, pg_intensity, pg_label_field),
+        "precursors": lambda: _build_precursor_adata(engine, feat_intensity, include_decoys, duplicates),
+        "proteins": lambda: _build_protein_adata(engine, pg_intensity, include_decoys, duplicates),
         "expression": lambda: _build_expression_adata(ds_path, file_prefix),
         "differential": lambda: _build_differential_adata(ds_path, file_prefix),
     }
@@ -875,6 +758,7 @@ def build_mudata(
     # incomplete view without scraping the log. Always set the key, so its
     # absence means "built by an older qpx", not "nothing failed".
     mdata.uns["qpx_failed_modalities"] = dict(failures)
+    mdata.uns["qpx_include_decoys"] = bool(include_decoys)
 
     # Attach feature mapping if both precursors and proteins are present
     if "precursors" in mod and "proteins" in mod:
@@ -886,15 +770,7 @@ def build_mudata(
 
     # Attach dataset-level metadata
     _attach_uns_metadata(engine, mdata)
-
-    # Sanitize NaN in object columns across all modalities to prevent
-    # h5py serialization errors (can't write NaN in vlen-string arrays).
-    for adata in mdata.mod.values():
-        for frame in (adata.obs, adata.var):
-            str_cols = frame.select_dtypes(include=["object"]).columns
-            if len(str_cols):
-                frame[str_cols] = frame[str_cols].fillna("")
-
+    _fill_string_nans(mdata)
     return mdata
 
 
@@ -944,7 +820,9 @@ def write_dataset_mudata(
                 reasons = reasons.get("qpx_failed_modalities") or {}
                 detail = "; ".join(f"{name} ({reasons[name]})" if name in reasons else name for name in sorted(missing))
                 raise ValueError(f"Missing required quantification modalities: {detail}")
-            mdata.write(str(h5mu_tmp))
+            # gzip took MSV000085836 from 587 to 404 MB and reads back identical; the shuffle
+            # filter cannot be passed, because anndata applies it to scalar datasets in uns.
+            mdata.write(str(h5mu_tmp), compression="gzip", compression_opts=4)
             h5mu_tmp.replace(h5mu_path)
         finally:
             dataset.close()

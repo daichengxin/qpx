@@ -5,16 +5,21 @@
 from qpx.core.data.base import BaseStructure
 from qpx.core.data.dataset import DatasetMeta, DatasetSchema
 from qpx.core.data.feature import Feature, FeatureSchema
+from qpx.core.data.fragment import Fragment, FragmentSchema
 from qpx.core.data.loader import load_schema
 from qpx.core.data.mz import MzSchema, MzSpectra
 from qpx.core.data.ontology import Ontology, OntologySchema
 from qpx.core.data.pepmap import PepMap, PepMapSchema
 from qpx.core.data.pg import PG, PgSchema
+from qpx.core.data.protein import Protein, ProteinSchema
+from qpx.core.data.proteoform import Proteoform, ProteoformSchema
 from qpx.core.data.provenance import Provenance, ProvenanceSchema
 from qpx.core.data.psm import PSM, PsmSchema
 from qpx.core.data.run import Run, RunSchema
 from qpx.core.data.sample import Sample, SampleSchema
 from qpx.core.data.schema import FieldDef, ValidationIssue, ValidationResult, ViewSchema
+from qpx.core.data.site import Site, SiteSchema
+from qpx.core.data.xic import Xic, XicSchema
 
 __all__ = [
     # Schema infrastructure
@@ -35,6 +40,13 @@ __all__ = [
     "Ontology",
     "Provenance",
     "PepMap",
+    "Site",
+    "Fragment",
+    "FragmentSchema",
+    "Protein",
+    "ProteinSchema",
+    "Proteoform",
+    "Xic",
     # Schemas
     "FeatureSchema",
     "PsmSchema",
@@ -46,4 +58,7 @@ __all__ = [
     "OntologySchema",
     "ProvenanceSchema",
     "PepMapSchema",
+    "SiteSchema",
+    "ProteoformSchema",
+    "XicSchema",
 ]

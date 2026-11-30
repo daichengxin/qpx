@@ -20,7 +20,7 @@ dependencies = [
     "pyarrow>=14.0",
     "pyopenms>=3.3.0,<4.0.0",
     "numpy>=1.24",
-    "duckdb>=1.3.0",
+    "duckdb>=1.5.0",
     "pyyaml>=6.0",
     "defusedxml>=0.7.1",
     # Canonical channel-label vocabulary (TMT/iTRAQ/SILAC/mTRAQ + synonyms) —
@@ -41,6 +41,7 @@ all = ["lxml>=4.9.0", "plotly>=5.0.0", "scikit-learn>=1.5.0", "mokume[directlfq]
 dev = [
     "pytest",
     "pytest-timeout",
+    "pytest-xdist",
     "hypothesis",
     "lxml>=4.9.0",
     "scikit-learn",
@@ -71,6 +72,7 @@ source = "vcs"
 
 [tool.hatch.version.raw-options]
 local_scheme = "no-local-version"
+dist_name = "qpx"
 
 [tool.hatch.build.targets.sdist]
 exclude = ["tests/examples"]

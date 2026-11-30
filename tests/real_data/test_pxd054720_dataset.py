@@ -9,7 +9,7 @@ Files:
     tests/examples/mzidentml/PXD054720/F001234.mgf.gz   (~25 MB, raw spectra)
 
 Markers:
-    @pytest.mark.large_data -- skipped in CI with ``-m "not large_data"``
+    @pytest.mark.large_data -- CI runs it with the integration tests, not the unit tests
 """
 
 import pytest
@@ -250,10 +250,10 @@ class TestOntologyQuerying:
         assert "field_name" in df.columns
         assert "ontology_name" in df.columns
 
-    def test_ontology_view_is_psm(self, dataset):
-        """All ontology entries should reference the 'psm' view."""
+    def test_ontology_describes_the_written_views(self, dataset):
+        """Ontology entries cover the views this mzIdentML conversion wrote."""
         df = dataset.ontology.to_df()
-        assert (df["view"] == "psm").all()
+        assert {"psm", "pg"} <= set(df["view"])
 
 
 # ---------------------------------------------------------------------------

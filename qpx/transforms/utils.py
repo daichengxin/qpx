@@ -13,6 +13,10 @@ _QPX_PARQUET_SUFFIXES = (
     ".ontology.parquet",
     ".provenance.parquet",
     ".pepmap.parquet",
+    ".site.parquet",
+    ".proteoform.parquet",
+    ".protein.parquet",
+    ".fragment.parquet",
     ".mz.parquet",
 )
 

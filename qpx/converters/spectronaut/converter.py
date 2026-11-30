@@ -9,8 +9,10 @@ from qpx._version import __version__
 from qpx.converters.base import resolve_columns
 from qpx.converters.mappings import get_field_mappings, get_tool_meta
 from qpx.converters.orchestrator import BaseOrchestrator
+from qpx.converters.sdrf import convert_sdrf_views
 from qpx.converters.spectronaut.feature_adapter import SpectronautFeatureAdapter
 from qpx.converters.spectronaut.pg_adapter import SpectronautPgAdapter
+from qpx.converters.spectronaut.report_layout import long_columns, report_header, unavailable_views
 from qpx.core.constants import FEATURE, ONTOLOGY, PG, RUN, SAMPLE
 from qpx.core.scores import field_ontology_entries, score_ontology_entries
 
@@ -26,22 +28,31 @@ class SpectronautConverter(BaseOrchestrator):
         sdrf_path=None,
         max_memory=None,
         max_cpus=None,
-        compression: str = "zstd",
     ):
         """Initialize converter with report path and DuckDB settings."""
         self.report_path = str(report_path)
         self.sdrf_path = str(sdrf_path) if sdrf_path else None
-        self._memory = max_memory or "16GB"
-        self._threads = max_cpus or 4
-        self._compression = compression
+        self._memory = max_memory
+        self._threads = max_cpus
         self._ontology_entries: list[dict] = []
         self._resolved_mappings_by_view: dict[str, dict] = {}
+
+    def available_views(self) -> list[str]:
+        """The views this report can produce, warning about the others; raises when it produces none."""
+        unavailable = unavailable_views(long_columns(report_header(self.report_path)))
+        for view, reason in unavailable.items():
+            logger.warning("Skipping the %s view: %s", view, reason)
+        views = [view for view in (FEATURE, PG) if view not in unavailable]
+        if not views:
+            raise ValueError(f"{self.report_path} is not a convertible Spectronaut report: {'; '.join(unavailable.values())}")
+        return views
 
     def convert_features(
         self,
         qvalue_threshold=None,
         output_folder=".",
         output_prefix=None,
+        fragments=False,
     ):
         """Convert Spectronaut features to feature.parquet."""
         output_folder = Path(output_folder)
@@ -49,7 +60,6 @@ class SpectronautConverter(BaseOrchestrator):
         with SpectronautFeatureAdapter(
             duckdb_memory=self._memory,
             duckdb_threads=self._threads,
-            compression=self._compression,
         ) as adapter:
             adapter.convert(
                 spectronaut_report=self.report_path,
@@ -60,6 +70,8 @@ class SpectronautConverter(BaseOrchestrator):
             self._ontology_entries.extend(score_ontology_entries(adapter.get_discovered_scores(), view=FEATURE))
             cols = adapter.get_table_columns("report")
             self._resolved_mappings_by_view[FEATURE] = resolve_columns(get_field_mappings("spectronaut", "feature"), cols)
+            if fragments:
+                adapter.write_fragments(str(output_folder / f"{prefix}.fragment.parquet"))
         logger.info("Spectronaut feature conversion complete")
 
     def convert_pg(
@@ -73,7 +85,6 @@ class SpectronautConverter(BaseOrchestrator):
         with SpectronautPgAdapter(
             duckdb_memory=self._memory,
             duckdb_threads=self._threads,
-            compression=self._compression,
         ) as adapter:
             adapter.convert(
                 spectronaut_report=self.report_path,
@@ -94,24 +105,8 @@ class SpectronautConverter(BaseOrchestrator):
         if not self.sdrf_path:
             logger.warning("No SDRF path provided — skipping sample/run conversion")
             return
-        try:
-            from qpx.converters.sdrf import SdrfConverter
-
-            with SdrfConverter() as sdrf_conv:
-                sdrf_conv.convert(
-                    sdrf_path=self.sdrf_path,
-                    sample_output=str(output_folder / f"{prefix}.sample.parquet"),
-                    run_output=str(output_folder / f"{prefix}.run.parquet"),
-                )
-                self._ontology_entries.extend(sdrf_conv.run_ontology_entries())
+        if convert_sdrf_views(self.sdrf_path, output_folder, prefix, self._ontology_entries):
             logger.info("SDRF conversion complete (sample + run)")
-        except (ValueError, KeyError, OSError, TypeError) as exc:
-            logger.warning("SDRF conversion skipped (incomplete SDRF?): %s", exc)
-            for suffix in (".sample.parquet", ".run.parquet"):
-                corrupt = output_folder / f"{prefix}{suffix}"
-                if corrupt.exists():
-                    corrupt.unlink()
-                    logger.debug("Removed corrupt %s", corrupt)
 
     def write_ontology(
         self,
@@ -147,7 +142,7 @@ class SpectronautConverter(BaseOrchestrator):
                 "tool_uri": None,
                 "parameters": None,
                 "config": None,
-                "output_views": [FEATURE, PG],
+                "output_views": list(self._resolved_mappings_by_view),
             },
             {
                 "step_order": 2,
@@ -163,7 +158,7 @@ class SpectronautConverter(BaseOrchestrator):
                     },
                 ],
                 "config": None,
-                "output_views": [FEATURE, PG, SAMPLE, RUN, ONTOLOGY],
+                "output_views": [*self._resolved_mappings_by_view, SAMPLE, RUN, ONTOLOGY],
             },
         ]
         self._write_provenance(Path(output_folder), prefix, records)

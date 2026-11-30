@@ -1,7 +1,6 @@
 """Unit tests for converter utility methods added in recent commits.
 
 Tests cover:
-- BaseConverter._escape_path (SQL path injection prevention)
 - MaxQuantPgAdapter._extract_protein_names / _extract_gene_names
 - MaxQuantFeatureAdapter._detect_pg_columns / _build_pg_lookup / _lookup_pg_metadata
 """
@@ -9,10 +8,9 @@ Tests cover:
 import pandas as pd
 import pytest
 
-from qpx.converters.base import BaseConverter
 from qpx.converters.maxquant.feature_adapter import MaxQuantFeatureAdapter
 from qpx.converters.maxquant.pg_adapter import MaxQuantPgAdapter
-from qpx.converters.utils import parse_uniprot_id, strip_uniprot_prefix
+from qpx.converters.utils import canonical_accession, parse_uniprot_id
 from qpx.core.files import run_file_stem
 
 
@@ -34,40 +32,6 @@ from qpx.core.files import run_file_stem
 )
 def test_run_file_stem_preserves_meaningful_dots(value, expected):
     assert run_file_stem(value) == expected
-
-
-# ---------------------------------------------------------------------------
-# BaseConverter._escape_path
-# ---------------------------------------------------------------------------
-
-
-class TestEscapePath:
-    """Validate SQL path escaping."""
-
-    def test_normal_path(self):
-        result = BaseConverter._escape_path("/data/results.txt")
-        if result != "/data/results.txt":
-            raise AssertionError(f"Expected '/data/results.txt', got {result!r}")
-
-    def test_path_with_single_quote(self):
-        result = BaseConverter._escape_path("O'Brien/data.txt")
-        if result != "O''Brien/data.txt":
-            raise AssertionError(f"Expected \"O''Brien/data.txt\", got {result!r}")
-
-    def test_path_with_multiple_quotes(self):
-        result = BaseConverter._escape_path("a'b'c.txt")
-        if result != "a''b''c.txt":
-            raise AssertionError(f"Expected \"a''b''c.txt\", got {result!r}")
-
-    def test_windows_path(self):
-        result = BaseConverter._escape_path("C:\\Users\\test\\file.txt")
-        if result != "C:\\Users\\test\\file.txt":
-            raise AssertionError(f"Expected windows path unchanged, got {result!r}")
-
-    def test_empty_path(self):
-        result = BaseConverter._escape_path("")
-        if result != "":
-            raise AssertionError(f"Expected empty string, got {result!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -272,22 +236,28 @@ class TestParseUniprotId:
 
 
 class TestStripUniprotPrefix:
-    """Only ``sp|``/``tr|``-prefixed ids are stripped; everything else is verbatim."""
+    """Only ``sp|``/``tr|`` ids of a UniProtKB accession are stripped; everything else is verbatim."""
 
     @pytest.mark.parametrize(
         ("entry", "expected"),
         [
             ("sp|P55011|S12A2_HUMAN", "P55011"),
             ("tr|A0A3B3IS91|X_HUMAN", "A0A3B3IS91"),
+            ("sp|P04637-2|P53_HUMAN", "P04637-2"),
             ("P55011", "P55011"),  # bare accession untouched
             ("CON__P1", "CON__P1"),  # contaminant prefix, no sp|/tr| -> verbatim
-            ("REV__sp|P1|N", "REV__sp|P1|N"),  # decoy: not a leading sp|/tr| -> verbatim
+            ("REV__sp|P55011|N", "REV__P55011"),  # the decoy marker stays on the bare accession
+            ("CONTAM_sp|CONTAM_P02768|N", "CONTAM_P02768"),  # the marker is not doubled
+            ("sp|Cont_Q7SIH1|A2MG_BOVIN", "Cont_Q7SIH1"),  # the quantms contaminant marker
+            ("sp|MYPROT1|X_HUMAN", "sp|MYPROT1|X_HUMAN"),  # not a UniProtKB accession -> verbatim
+            ("tr|A9ET61|A9ET61_SORC5_rev", "tr|A9ET61|A9ET61_SORC5_rev"),  # a decoy suffix keeps it apart from the target
+            ("CONTAM_sp|CONTAM_P1|N", "CONTAM_sp|CONTAM_P1|N"),
             ("xyz|abc", "xyz|abc"),  # pipe but not a UniProt db prefix -> verbatim
             ("", ""),
         ],
     )
     def test_strip(self, entry, expected):
-        assert strip_uniprot_prefix(entry) == expected
+        assert canonical_accession(entry) == expected
 
 
 def test_uniprot_entry_name_only_for_three_field_ids():

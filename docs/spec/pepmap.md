@@ -17,6 +17,7 @@ The YAML schema definition lives at `qpx/core/data/schemas/pepmap.yaml` in the s
 | `sequence` | Unmodified peptide amino acid sequence | string | yes |
 | `peptidoform` | ProForma notation | string | yes |
 | `pg_accessions` | Protein accessions with optional positions (start, end, pre, post) | list\<pg_protein\> | no |
+| `sequence_edits` | Sequence changes the peptide carries relative to a reference protein it maps to (see [Sequence Edits](sequence-edits.md)); optional column | list\<peptide_sequence_edit\>, null | optional |
 | `is_unique` | `true` if peptide maps to exactly one protein | bool | no |
 
 The `pg_protein` struct contains:
@@ -57,7 +58,7 @@ print(f"Unique peptides: {unique.count()}")
 
 ## Relationship to Other Views
 
-The `pepmap` complements the `pg_accessions` field on Feature views:
+The `pepmap` complements the `pg_accessions` field on Feature views. `pepmap` holds the **evidence proteins**, all the proteins the peptide maps to; `pg_accessions` holds the **assigned group**, which for a razor assignment names fewer proteins than the evidence:
 
 - **Feature `pg_accessions`**: A nested list of `pg_protein` structs on each row. Simple but duplicates strings at scale.
 - **`pepmap.parquet`**: A deduplicated lookup table with positional info and uniqueness flags. More space-efficient for large datasets.

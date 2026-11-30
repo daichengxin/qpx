@@ -4,41 +4,36 @@ Protein groups come from the OpenMS protein-inference graph: indistinguishable
 protein groups when present, else each protein hit as a singleton group. Peptide
 counts come from the peptide→protein evidence links.
 
-**Interim protein intensity**: the consensusXML has no protein-level abundance
-(that lived in the mzTab), so until OpenMS ``-out_qpx`` provides the authoritative
-number we roll one up ourselves — the **unnormalized sum of the group's unique
-peptides** (quantms ``unique_peptides`` policy, no normalization), per
-``(protein group, grouped_runs unit, label)``. It is *not* the authoritative
-quant, so every quantified row carries a ``quantification_method`` cv_param; set
-``top=3`` to mirror the ProteomicsLFQ/IsobaricWorkflow default instead of summing
-all peptides. Rows stay ``intensity``-null where a group has no unique-peptide
-signal. One row per ``(protein group, grouped_runs, label)`` — the quantification
-unit(s) from the SDRF when given, otherwise the whole run set as a single unit.
+**Protein intensity**: the abundance OpenMS recorded for the group
+(``fraction_group_level_abundance``, see :mod:`.protein_quant`) when the input has
+any. Files without one (quantms feeds ProteinQuantifier separately) get a roll-up
+instead: the **unnormalized sum of the group's unique peptides** (quantms
+``unique_peptides`` policy, no normalization), per ``(protein group, grouped_runs
+unit, label)``. A ``quantification_method`` cv_param names the source of every quantified row, and
+the roll-up stays available as an additional intensity beside OpenMS' value. Rows
+stay ``intensity``-null where a group has no signal. One row per ``(protein group,
+grouped_runs, label)``; a quantification unit comes from the SDRF, else from the
+``fraction_group`` of the map list, else it is one run.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 from collections import defaultdict
 from typing import Optional
 
 from qpx.converters.channel_labels import fraction_groups_from_sdrf
-from qpx.converters.openms_consensus.feature_adapter import (
-    column_runs,
-    feature_map_info,
-    feature_records_for_cf,
-    identification_context,
-    load_consensus_map,
-    removed_same_peptide_ids,
-    to_proforma,
-)
-from qpx.converters.openms_consensus.feature_dedup import FeatureDeduplicator, feature_ids
+from qpx.converters.openms_consensus.feature_adapter import is_decoy_hit, to_proforma
 from qpx.converters.openms_consensus.protein_groups import ProteinGroupIndex, identification_identifier
-from qpx.converters.openms_consensus.psm_adapter import _run_resolver
-from qpx.converters.utils import is_contaminant_accession, safe_float, uniprot_entry_name
+from qpx.converters.openms_consensus.protein_quant import fraction_group_units, quant_by_unit
+from qpx.converters.utils import canonical_accession, is_contaminant_accession, safe_float, uniprot_entry_name
 from qpx.core.protein_sequence import average_molecular_weight_kda
 
+_log = logging.getLogger(__name__)
 _GENE_RE = re.compile(r"GN=([^\s]+)")
+_OPENMS_QUANT_METHOD = "openms_protein_abundance"
+_SUM_QUANT_METHOD = "unnormalized_unique_peptide_sum"
 
 
 class _ProteinMaps:
@@ -47,12 +42,16 @@ class _ProteinMaps:
     ``acc_to_*`` power the per-group unions; ``pep_to_accs`` / ``feat_to_accs`` are
     the inverse (peptide/feature -> the accessions it maps to) used to decide which
     peptides/features are *unique* to a group (map only to proteins in it) — the
-    same ``unique_peptides`` policy the intensity rollup uses.
+    same ``unique_peptides`` policy the intensity rollup uses. ``acc_to_runs``
+    holds every run that can carry a row (quantified or identified);
+    ``acc_to_psm_runs`` only the runs of the accession's own PSMs, its
+    identification evidence.
     """
 
     def __init__(self):
         self.acc_to_pep: dict[str, set[str]] = defaultdict(set)
         self.acc_to_runs: dict[str, set[str]] = defaultdict(set)
+        self.acc_to_psm_runs: dict[str, set[str]] = defaultdict(set)
         self.acc_to_feat: dict[str, set[tuple]] = defaultdict(set)
         self.pep_to_accs: dict[str, set[str]] = defaultdict(set)
         self.feat_to_accs: dict[tuple, set[str]] = defaultdict(set)
@@ -69,22 +68,30 @@ class ProteinGroupAccumulator:
         self.maps = _ProteinMaps()
         self.pep_intensity: dict = defaultdict(float)
         self.map_info: dict = {}
+        self.fraction_units: set[tuple[str, ...]] = set()
+        self.protein_quant: dict = {}
         self._protein_ids: list = []
         self._inputs = 0
 
-    def add_source(self, cm, map_info) -> None:
-        """Register one input's protein identifications and map columns."""
+    def add_source(self, cm, map_info, path: str) -> None:
+        """Register one input's protein identifications, map columns, units and abundances."""
         self.map_info.update({(self._inputs, idx): info for idx, info in map_info.items()})
         self._protein_ids.extend(cm.getProteinIdentifications())
         self._inputs += 1
+        runs = {idx: run for idx, (run, _label) in map_info.items()}
+        labels = {idx: label for idx, (_run, label) in map_info.items()}
+        self.fraction_units.update(fraction_group_units(cm, runs).values())
+        self.protein_quant.update(quant_by_unit(cm, runs, labels, path))
 
     def getProteinIdentifications(self) -> list:  # pylint: disable=invalid-name
         """ProteinIdentifications of every input (pyopenms accessor name)."""
         return self._protein_ids
 
-    def build(self, sdrf_path, top) -> list[dict]:
+    def build(self, sdrf_path) -> list[dict]:
         """pg records over all inputs."""
-        return build_pg_records(self, self.map_info, self.maps, self.pep_intensity, sdrf_path, top)
+        return build_pg_records(
+            self, self.map_info, self.maps, self.pep_intensity, sdrf_path, self.fraction_units, self.protein_quant
+        )
 
 
 def _evidence_accession(ev) -> str | None:
@@ -94,8 +101,13 @@ def _evidence_accession(ev) -> str | None:
     return acc.decode() if isinstance(acc, bytes) else str(acc)
 
 
-def _collect_pid(pid, runs: set[str], m: _ProteinMaps) -> None:
-    """Fold one PeptideIdentification's evidence into the accession maps."""
+def _collect_pid(pid, runs: set[str], psm_run: str | None, m: _ProteinMaps) -> None:
+    """Fold one PeptideIdentification's evidence into the accession maps.
+
+    ``runs`` are the runs its consensus feature quantified; ``psm_run`` is the
+    PSM's own run (``None`` when it cannot be resolved).
+    """
+    psm_runs = {psm_run} if psm_run else set()
     for hit in pid.getHits():
         seq_obj = hit.getSequence()
         seq = seq_obj.toUnmodifiedString()
@@ -105,7 +117,8 @@ def _collect_pid(pid, runs: set[str], m: _ProteinMaps) -> None:
             if acc:
                 m.acc_to_pep[acc].add(seq)
                 m.acc_to_feat[acc].add(feat)
-                m.acc_to_runs[acc] |= runs
+                m.acc_to_runs[acc] |= runs | psm_runs
+                m.acc_to_psm_runs[acc] |= psm_runs
                 m.pep_to_accs[seq].add(acc)
                 m.feat_to_accs[feat].add(acc)
 
@@ -116,36 +129,24 @@ def _cf_runs(cf, map_run: dict[int, str]) -> set[str]:
     return runs
 
 
-def accumulate_cf_maps(cf, map_run: dict[int, str], m: _ProteinMaps) -> None:
+def accumulate_cf_maps(cf, map_run: dict[int, str], resolve_run, m: _ProteinMaps) -> None:
     """Fold one consensus feature's assigned IDs into the accession maps (per-cf)."""
     runs = _cf_runs(cf, map_run)
     for pid in cf.getPeptideIdentifications():
-        _collect_pid(pid, runs, m)
+        # The PSM's own run, resolved as the PSM view does.
+        _collect_pid(pid, runs, resolve_run(pid, cf_runs=runs), m)
 
 
 def accumulate_unassigned_maps(pid, resolve_run, m: _ProteinMaps) -> None:
     """Fold one unassigned PeptideIdentification into the accession maps."""
-    run = resolve_run(pid)
-    _collect_pid(pid, {run} if run else set(), m)
-
-
-def _protein_maps(cm) -> _ProteinMaps:
-    """Index peptide/feature/run evidence by accession (see :class:`_ProteinMaps`)."""
-    map_run = column_runs(cm)
-    resolve_run = _run_resolver(cm)
-    m = _ProteinMaps()
-    for cf in cm:  # assigned IDs: runs are the consensus feature's member maps
-        accumulate_cf_maps(cf, map_run, m)
-    for pid in cm.getUnassignedPeptideIdentifications():  # run from map_index or id_merge_index (merge order)
-        accumulate_unassigned_maps(pid, resolve_run, m)
-    return m
+    _collect_pid(pid, set(), resolve_run(pid), m)
 
 
 def accumulate_consensus_map(cm, map_info, resolve_run, m: _ProteinMaps) -> None:
     """Fold all identification evidence into the shared maps, including duplicate peaks."""
     map_run = {idx: run for idx, (run, _label) in map_info.items()}
     for cf in cm:
-        accumulate_cf_maps(cf, map_run, m)
+        accumulate_cf_maps(cf, map_run, resolve_run, m)
     for pid in cm.getUnassignedPeptideIdentifications():
         accumulate_unassigned_maps(pid, resolve_run, m)
 
@@ -171,11 +172,11 @@ def _protein_hit_meta(prot) -> tuple[dict[str, bool], dict[str, float], dict[str
     for hit in prot.getHits():
         acc = _acc_str(hit.getAccession())
         if hit.metaValueExists("target_decoy"):
-            acc_decoy[acc] = "decoy" in str(hit.getMetaValue("target_decoy")).lower()
+            acc_decoy[acc] = is_decoy_hit(hit)
         score = safe_float(hit.getScore())
         if score_is_qvalue and score is not None:
             acc_qvalue[acc] = score
-        gene = _GENE_RE.search(str(hit.getDescription() or "")) if hasattr(hit, "getDescription") else None
+        gene = _GENE_RE.search(str(hit.getDescription() or ""))
         if gene:
             acc_gene[acc] = gene.group(1)
     return acc_decoy, acc_qvalue, acc_gene
@@ -319,61 +320,13 @@ def protein_group_maps(cm) -> tuple[ProteinGroupIndex, dict[tuple[str, ...], tup
     return group_map, group_meta
 
 
-def accession_to_group(cm) -> dict[str, list[str]]:
-    """Map unambiguous accessions to their full protein-group membership.
-
-    group[0] remains the producer's leader. For shared accessions and groups from
-    multiple identification runs, use the full index in ``protein_group_maps``.
-    """
-    group_map, _ = protein_group_maps(cm)
-    return group_map.unambiguous_accessions()
-
-
-def _map_info(cm) -> dict[int, tuple[str, str]]:
-    """Map index -> (run_file_name, channel label), matching the feature adapter.
-
-    Isobaric channels are detected from the map label (``tmt6plex_126`` ->
-    ``TMT126``); everything else is ``LFQ``. ``experiment_type`` is not used — it
-    is ``"label-free"`` even for real quantms TMT output.
-    """
-    return feature_map_info(cm)
-
-
-def _peptide_intensities(cm, map_info: dict[int, tuple[str, str]]) -> dict[tuple[str, str, str], float]:
-    """Return ``(peptide, run, label) -> summed feature intensity``.
-
-    Peptides are keyed by unmodified sequence (matching :func:`_protein_maps`, so
-    the same peptide->accession map drives the unique-to-group test). Feature
-    intensities are summed per (peptide, run, label) — charge states / peptidoforms
-    of one sequence roll up together.
-    """
-    pep_intensity: dict[tuple[str, str, str], float] = defaultdict(float)
-    dedup = FeatureDeduplicator(pep_intensity)
-    removed, confidence = identification_context(cm)
-    resolve_run = _run_resolver(cm)
-    group_map, group_meta = protein_group_maps(cm)
-    for cf in cm:
-        records = feature_records_for_cf(
-            cf,
-            map_info,
-            group_map,
-            group_meta=group_meta,
-            resolve_run=resolve_run,
-            removed_pids=removed_same_peptide_ids(cf, removed),
-            confidence=confidence,
-        )
-        dedup.keep(records, feature_ids(records), float(cf.getQuality()))
-    return pep_intensity
-
-
-def _protein_intensity(group_peps, group_accs, unit, label, pep_intensity, pep_accs, top) -> Optional[float]:
-    """Interim protein-group intensity for one ``(unit, label)``.
+def _protein_intensity(group_peps, group_accs, unit, label, pep_intensity, pep_accs) -> Optional[float]:
+    """Unnormalized protein-group roll-up for one ``(unit, label)``.
 
     Sum of the group's **unique** peptides — those mapping only to proteins in the
     group (the quantms ``unique_peptides`` policy) — with **no normalization**.
-    ``top > 0`` keeps only the N most-abundant peptides (quantms/ProteomicsLFQ
-    default is 3); ``top = 0`` sums all. Returns ``None`` when the group has no
-    unique-peptide signal in this unit+label (stays identification-only).
+    Returns ``None`` when the group has no unique-peptide signal in this
+    unit+label (stays identification-only).
     """
     abundances = []
     for pep in group_peps:
@@ -384,118 +337,140 @@ def _protein_intensity(group_peps, group_accs, unit, label, pep_intensity, pep_a
             abundances.append(ab)
     if not abundances:
         return None
-    abundances.sort(reverse=True)
-    if top and top > 0:
-        abundances = abundances[:top]
     return sum(abundances)
 
 
-def consensus_protein_groups_to_records(
-    consensusxml_path: str | None = None,
-    sdrf_path: Optional[str] = None,
-    cm=None,
-    top: int = 0,
-) -> list[dict]:
-    """Return QPX pg record dicts: one per (protein group, unit, label).
-
-    ``intensity`` is an **interim, unnormalized total** — the sum of the group's
-    unique-peptide feature intensities for that unit+label (quantms
-    ``unique_peptides`` policy, no normalization), until OpenMS ``-out_qpx``
-    provides the authoritative protein quant. ``top`` bounds the peptides used
-    (``0`` = all; set to 3 to mirror the ProteomicsLFQ/IsobaricWorkflow default).
-    Each quantified row is stamped with a ``quantification_method`` cv_param so it
-    is never mistaken for the authoritative number. Pass either
-    ``consensusxml_path`` (loaded here) or an already-loaded ``cm``.
-    """
-    cm = cm if cm is not None else load_consensus_map(consensusxml_path)
-    map_info = _map_info(cm)
-    m = _protein_maps(cm)
-    pep_intensity = _peptide_intensities(cm, map_info)
-    return build_pg_records(cm, map_info, m, pep_intensity, sdrf_path, top)
-
-
-def pg_units_and_labels(map_info, sdrf_path) -> tuple[set[tuple[str, ...]], list[str]]:
+def pg_units_and_labels(map_info, sdrf_path, fraction_units=()) -> tuple[set[tuple[str, ...]], list[str]]:
     """Return the ``(grouped_runs units, labels)`` a pg build spans for this map.
 
     Used by :func:`build_pg_records` (which emits one row per (group, unit,
     label)) to decide how runs are grouped into quantification units and which
-    labels exist. A unit is the set of raw files aggregated together (SDRF
-    fractions grouped; else all runs as one unit); labels are the isobaric
-    channels or ``LFQ``.
+    labels exist. A unit is the set of raw files aggregated together: from the
+    SDRF, else the map list's ``fraction_group``, else each run on its own.
     """
-    all_runs = sorted({run for run, _ in map_info.values()})
-    # grouped_runs unit per run, from the SDRF (fractions grouped); else one unit.
-    run_to_grouped = fraction_groups_from_sdrf(sdrf_path)
-    units = {tuple(v) for v in run_to_grouped.values()} if run_to_grouped else {tuple(all_runs)}
     labels = sorted({label for _, label in map_info.values()})
-    return units, labels
+    run_to_grouped = fraction_groups_from_sdrf(sdrf_path)
+    if run_to_grouped:
+        return {tuple(v) for v in run_to_grouped.values()}, labels
+    all_runs = sorted({run for run, _ in map_info.values()})
+    covered = {run for unit in fraction_units for run in unit}
+    if len(all_runs) > 1 and covered != set(all_runs):
+        _log.warning(
+            "No SDRF and no complete fraction_group in the map list: each of the %d runs becomes its own "
+            "pg quantification unit. Pass an SDRF if runs are fractions of one sample.",
+            len(all_runs),
+        )
+    return set(fraction_units) | {(run,) for run in all_runs if run not in covered}, labels
 
 
-def build_pg_records(cm, map_info, m: _ProteinMaps, pep_intensity: dict, sdrf_path, top: int) -> list[dict]:
+def _group_sequence_counts(accs, m: _ProteinMaps) -> tuple[set, set, dict]:
+    """Count all and group-unique peptide sequences and features."""
+    group_accs = set(accs)
+    peptide_seqs: set[str] = set()
+    feats: set[tuple] = set()
+    for acc in accs:
+        peptide_seqs |= m.acc_to_pep.get(acc, set())
+        feats |= m.acc_to_feat.get(acc, set())
+    # total = every peptide/feature of the group; unique = those mapping only
+    # to proteins in this group (same policy as the intensity rollup).
+    n_pep_total = len(peptide_seqs)
+    n_feat_total = len(feats)
+    n_pep_unique = sum(1 for p in peptide_seqs if m.pep_to_accs.get(p, set()).issubset(group_accs))
+    n_feat_unique = sum(1 for ft in feats if m.feat_to_accs.get(ft, set()).issubset(group_accs))
+    return (
+        peptide_seqs,
+        group_accs,
+        {
+            "peptide_counts": {"unique_sequences": n_pep_unique, "total_sequences": n_pep_total},
+            "feature_counts": {"unique_features": n_feat_unique, "total_features": n_feat_total},
+        },
+    )
+
+
+def _pg_group_fields(accs, m, acc_decoy, acc_qvalue, acc_gene, properties) -> dict:
+    """Build protein identity, properties and confidence shared by all units."""
+    anchor = accs[0]
+    # Prefer the target_decoy meta; fall back to the accession prefix.
+    is_decoy = all(acc_decoy.get(a, _is_decoy_accession(a)) for a in accs)
+    global_qvalue, genes = _group_qvalue_and_genes(accs, acc_qvalue, acc_gene)
+    # Entry names from the ``db|ACC|NAME`` accessions, aligned with pg_accessions;
+    # null unless every member has one, so a partial list never misaligns.
+    member_names = [uniprot_entry_name(a) for a in accs]
+    pg_names = member_names if all(member_names) else None
+    return {
+        "pg_accessions": [canonical_accession(a) for a in accs],
+        "pg_names": pg_names,
+        "anchor_protein": canonical_accession(anchor),
+        **properties.get(anchor, {}),
+        "global_qvalue": global_qvalue,
+        "is_decoy": is_decoy,
+        "contaminant": any(_is_contaminant(a) for a in accs),
+        "gg_accessions": genes,
+        "gg_names": genes,
+        "peptides": [{"protein_name": canonical_accession(a), "peptide_count": len(m.acc_to_pep.get(a, set()))} for a in accs],
+    }
+
+
+def _quant_fields(openms, rollup, label: str, reported: bool) -> dict:
+    """Intensity of one pg row: OpenMS' abundance in an input that reports them, else the roll-up."""
+    if not reported:
+        return {
+            "intensity": rollup,
+            "cv_params": [{"cv_name": "quantification_method", "cv_value": _SUM_QUANT_METHOD}] if rollup is not None else None,
+        }
+    openms = openms or {}
+    extra = [{"intensity_name": _SUM_QUANT_METHOD, "intensity_value": rollup}] if rollup is not None else []
+    extra += [{"intensity_name": name, "intensity_value": value} for name, value in openms.get("ratios", {}).items()]
+    abundance = openms.get("abundance")
+    return {
+        "intensity": abundance,
+        "cv_params": [{"cv_name": "quantification_method", "cv_value": _OPENMS_QUANT_METHOD}] if abundance is not None else None,
+        "additional_intensities": [{"label": label, "intensities": extra}] if extra else None,
+    }
+
+
+def build_pg_records(
+    cm, map_info, m: _ProteinMaps, pep_intensity: dict, sdrf_path, fraction_units=(), protein_quant=None
+) -> list[dict]:
     """Build pg records from already-accumulated maps + peptide intensities.
 
     Separated from the accumulation so both the multi-pass adapter and the
     streaming driver share the exact record-building logic.
     """
-    # One pg row per (protein group, unit, label): the isobaric channels, or "LFQ".
-    units, labels = pg_units_and_labels(map_info, sdrf_path)
-
+    # One pg row per (protein group, unit, label): the isobaric or MS1 channels, or "LFQ".
+    units, labels = pg_units_and_labels(map_info, sdrf_path, fraction_units)
+    protein_quant = protein_quant or {}
+    reported_units = {key[1] for key in protein_quant}
     acc_decoy, acc_qvalue, acc_gene, groups = _merge_protein_ids(cm)
     properties = _protein_properties(cm)
-    quant_method = "unnormalized_unique_peptide_sum" if not top else f"unnormalized_unique_peptide_top{top}_sum"
-
     records: list[dict] = []
     for accs in groups:
-        anchor = accs[0]
-        group_accs = set(accs)
-        peptide_seqs: set[str] = set()
-        feats: set[tuple] = set()
-        for acc in accs:
-            peptide_seqs |= m.acc_to_pep.get(acc, set())
-            feats |= m.acc_to_feat.get(acc, set())
-        # total = every peptide/feature of the group; unique = those mapping only
-        # to proteins in this group (same policy as the intensity rollup).
-        n_pep_total = len(peptide_seqs)
-        n_feat_total = len(feats)
-        n_pep_unique = sum(1 for p in peptide_seqs if m.pep_to_accs.get(p, set()).issubset(group_accs))
-        n_feat_unique = sum(1 for ft in feats if m.feat_to_accs.get(ft, set()).issubset(group_accs))
-        # Prefer the target_decoy meta; fall back to the accession prefix.
-        is_decoy = all(acc_decoy.get(a, _is_decoy_accession(a)) for a in accs)
-        global_qvalue, genes = _group_qvalue_and_genes(accs, acc_qvalue, acc_gene)
-        # Entry names from the ``db|ACC|NAME`` accessions, aligned with pg_accessions;
-        # null unless every member has one, so a partial list never misaligns.
-        member_names = [uniprot_entry_name(a) for a in accs]
-        pg_names = member_names if all(member_names) else None
-        # Only the quantification units where this group was actually identified
-        # (its peptides appear in a run of that unit) — not every unit.
+        peptide_seqs, group_accs, counts = _group_sequence_counts(accs, m)
+        group_fields = _pg_group_fields(accs, m, acc_decoy, acc_qvalue, acc_gene, properties)
+        # Only the quantification units where this group was identified or
+        # quantified — not every unit. A group with no attributable run gets no row.
         group_runs: set[str] = set()
+        psm_runs: set[str] = set()
         for acc in accs:
             group_runs |= m.acc_to_runs.get(acc, set())
-        group_units = [unit for unit in units if group_runs.intersection(unit)] or list(units)
+            psm_runs |= m.acc_to_psm_runs.get(acc, set())
+        group_units = [unit for unit in units if group_runs.intersection(unit)]
         for unit in group_units:
             for label in labels:
-                intensity = _protein_intensity(peptide_seqs, group_accs, unit, label, pep_intensity, m.pep_to_accs, top)
-                cv_params = [{"cv_name": "quantification_method", "cv_value": quant_method}] if intensity is not None else None
+                rollup = _protein_intensity(peptide_seqs, group_accs, unit, label, pep_intensity, m.pep_to_accs)
+                unit_key = tuple(sorted(unit))
+                openms = protein_quant.get((frozenset(accs), unit_key, label))
+                # Without a PSM of the group in this unit, only a measured quantity
+                # (e.g. a transferred feature) is evidence: no null row.
+                if rollup is None and not (openms and openms["abundance"]) and not psm_runs.intersection(unit):
+                    continue
                 records.append(
                     {
-                        "pg_accessions": list(accs),
-                        "pg_names": pg_names,
-                        "anchor_protein": anchor,
-                        **properties.get(anchor, {}),
+                        **group_fields,
                         "grouped_runs": list(unit),
                         "label": label,
-                        # interim unnormalized total; null when the group has no
-                        # unique-peptide signal in this unit+label (see cv_params).
-                        "intensity": intensity,
-                        "global_qvalue": global_qvalue,
-                        "is_decoy": is_decoy,
-                        "contaminant": any(_is_contaminant(a) for a in accs),
-                        "gg_accessions": genes,
-                        "gg_names": genes,
-                        "peptide_counts": {"unique_sequences": n_pep_unique, "total_sequences": n_pep_total},
-                        "feature_counts": {"unique_features": n_feat_unique, "total_features": n_feat_total},
-                        "peptides": [{"protein_name": a, "peptide_count": len(m.acc_to_pep.get(a, set()))} for a in accs],
-                        "cv_params": cv_params,
+                        **counts,
+                        **_quant_fields(openms, rollup, label, unit_key in reported_units),
                     }
                 )
     return records

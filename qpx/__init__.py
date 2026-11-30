@@ -11,28 +11,38 @@ from qpx.collection import DatasetCollection
 
 # --- Data structure classes ---
 from qpx.core.data.feature import Feature
+from qpx.core.data.fragment import Fragment
 from qpx.core.data.mz import MzSpectra
 from qpx.core.data.pepmap import PepMap
 from qpx.core.data.pg import PG
+from qpx.core.data.protein import Protein
+from qpx.core.data.proteoform import Proteoform
 from qpx.core.data.psm import PSM
 from qpx.core.data.run import Run
 from qpx.core.data.sample import Sample
 
 # --- Validation ---
 from qpx.core.data.schema import ValidationIssue, ValidationResult
+from qpx.core.data.site import Site
+from qpx.core.data.xic import Xic
 from qpx.dataset import Dataset
 from qpx.writers.dataset import DatasetWriter
 
 # --- Writing ---
 from qpx.writers.feature import FeatureWriter
+from qpx.writers.fragment import FragmentWriter
 from qpx.writers.mz import MzWriter
 from qpx.writers.ontology import OntologyWriter
 from qpx.writers.pepmap import PepMapWriter
 from qpx.writers.pg import PgWriter
+from qpx.writers.protein import ProteinWriter
+from qpx.writers.proteoform import ProteoformWriter
 from qpx.writers.provenance import ProvenanceWriter
 from qpx.writers.psm import PsmWriter
 from qpx.writers.run import RunWriter
 from qpx.writers.sample import SampleWriter
+from qpx.writers.site import SiteWriter
+from qpx.writers.xic import XicWriter
 
 __all__ = [
     "views",
@@ -42,9 +52,14 @@ __all__ = [
     "MzSpectra",
     "PepMap",
     "PG",
+    "Fragment",
+    "Protein",
+    "Proteoform",
     "PSM",
     "Run",
     "Sample",
+    "Site",
+    "Xic",
     "ValidationIssue",
     "ValidationResult",
     "Dataset",
@@ -54,12 +69,16 @@ __all__ = [
     "OntologyWriter",
     "PepMapWriter",
     "PgWriter",
+    "FragmentWriter",
+    "ProteinWriter",
+    "ProteoformWriter",
     "ProvenanceWriter",
     "PsmWriter",
     "RunWriter",
     "SampleWriter",
+    "SiteWriter",
+    "XicWriter",
     "open_dataset",
-    "open",
     "read_feature",
     "read_psm",
     "read_pg",
@@ -67,6 +86,9 @@ __all__ = [
     "read_sample",
     "read_run",
     "read_pepmap",
+    "read_site",
+    "read_proteoform",
+    "read_xic",
 ]
 
 # --- Reading (data structures) ---
@@ -75,23 +97,6 @@ __all__ = [
 def open_dataset(path: str, structures: list[str] | None = None, **kwargs) -> Dataset:
     """Open a QPX dataset directory."""
     return Dataset(path, structures=structures, **kwargs)
-
-
-def open(path: str, structures: list[str] | None = None, **kwargs) -> Dataset:
-    """Open a QPX dataset directory.
-
-    .. deprecated:: 0.5.0
-        Use :func:`open_dataset` instead to avoid shadowing the built-in
-        ``open()``.
-    """
-    import warnings
-
-    warnings.warn(
-        "qpx.open() is deprecated, use qpx.open_dataset() instead",
-        DeprecationWarning,
-        stacklevel=2,
-    )
-    return open_dataset(path, structures=structures, **kwargs)
 
 
 def read_feature(path: str, **kwargs):
@@ -127,3 +132,18 @@ def read_run(path: str, **kwargs):
 def read_pepmap(path: str, **kwargs):
     """Open a single pepmap.parquet file."""
     return PepMap.from_file(path, **kwargs)
+
+
+def read_site(path: str, **kwargs):
+    """Open a single site.parquet file."""
+    return Site.from_file(path, **kwargs)
+
+
+def read_proteoform(path: str, **kwargs):
+    """Open a single proteoform.parquet file."""
+    return Proteoform.from_file(path, **kwargs)
+
+
+def read_xic(path: str, **kwargs):
+    """Open a single xic.parquet file."""
+    return Xic.from_file(path, **kwargs)

@@ -4,11 +4,15 @@ Provides temp directories, minimal valid Parquet files for each structure type,
 and a complete dataset directory with feature, pg, sample, and run parquets.
 """
 
-from pathlib import Path
+from contextlib import ExitStack
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
+from qpx.core.engine import create_connection
+from qpx.core.ontology import PublicOntology
+from qpx.core.struct_lists import file_layouts, restore_table
 from qpx.writers import (
     DatasetWriter,
     FeatureWriter,
@@ -20,14 +24,16 @@ from qpx.writers import (
     SampleWriter,
 )
 
-# Stable root paths for use by tests in subdirectories
-TESTS_ROOT = Path(__file__).parent
-PROJECT_ROOT = TESTS_ROOT.parent
-
-
 # ---------------------------------------------------------------------------
 # Shared schema/validation helpers (hoisted from unit tests)
 # ---------------------------------------------------------------------------
+
+
+def read_view_table(path):
+    """Read a view as an Arrow table with its logical list types."""
+    table = pq.read_table(path)
+    with create_connection() as con:
+        return restore_table(con, table, file_layouts(table.schema.metadata))
 
 
 def _placeholder(arrow_type):
@@ -74,33 +80,6 @@ def assert_pg_table_wellformed(table):
     for lbl in table.column("label").to_pylist():
         if lbl is not None:
             assert isinstance(lbl, str) and lbl
-
-
-def write_lfq_consensusxml(path, maps, trailing=""):
-    """Write a minimal LFQ consensusXML whose maps carry design UserParams.
-
-    ``maps`` is a list of ``(id, name, fraction_group, fraction, sample_name)``.
-    A ``None`` value for any of fraction_group/fraction/sample_name omits that
-    UserParam. ``trailing`` appends raw text after </mapList> (to exercise the
-    parser's early stop).
-    """
-    entries = []
-    for map_id, name, fgroup, fraction, sample in maps:
-        params = "".join(
-            f'<UserParam type="{typ}" name="{pname}" value="{val}"/>'
-            for pname, val, typ in (
-                ("fraction_group", fgroup, "int"),
-                ("fraction", fraction, "int"),
-                ("sample_name", sample, "string"),
-            )
-            if val is not None
-        )
-        entries.append(f'<map id="{map_id}" name="{name}" label="label-free">{params}</map>')
-    body = "".join(entries)
-    path.write_text(
-        f'<consensusXML><mapList count="{len(maps)}">{body}</mapList>{trailing}',
-        encoding="utf-8",
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -235,6 +214,24 @@ def make_pg_record(
         "molecular_weight": None,
         "additional_scores": None,
         "cv_params": None,
+    }
+
+
+def make_xic_record(feature_id, peptidoform="PEPTIDEK", run_file_name="run_01"):
+    """Create a minimal valid ms1 trace record dict that supports the feature *feature_id*."""
+    return {
+        "xic_id": f"{run_file_name}|{peptidoform}2|ms1",
+        "run_file_name": run_file_name,
+        "label": "LFQ",
+        "feature_ids": [feature_id],
+        "feature_scores": [{"feature_id": feature_id, "scores": None}],
+        "precursor_id": f"{peptidoform}2",
+        "peptidoform": peptidoform,
+        "charge": 2,
+        "transition": "ms1",
+        "transition_type": "ms1",
+        "rt": [60.0, 60.1, 60.2],
+        "intensity": [100.0, 200.0, 150.0],
     }
 
 
@@ -561,3 +558,23 @@ def dataset_dir(tmp_path):
         w.write_batch([make_dataset_record()])
 
     return ds_dir
+
+
+@pytest.fixture(name="local_ms_ontology")
+def _local_ms_ontology(tmp_path, monkeypatch):
+    """Provide ``install(terms, version=None)``, which serves a local PSI-MS ontology from ``PublicOntology``."""
+    with ExitStack() as stack:
+
+        def install(terms: dict[str, str], version: str | None = None) -> PublicOntology:
+            """Write an OBO file with one ``id: name`` term per entry and make it the PSI-MS ontology."""
+            header = f"data-version: {version}\n" if version else ""
+            body = "".join(f'\n[Term]\nid: {term_id}\nname: {name}\ndef: "{name}." []\n' for term_id, name in terms.items())
+            path = tmp_path / "psi-ms.obo"
+            path.write_text(header + body)
+            ontology = stack.enter_context(PublicOntology.from_obo(path))
+            monkeypatch.setattr("qpx.core.ontology.PublicOntology", lambda *_args, **_kwargs: ontology)
+            monkeypatch.setattr("qpx.core.scores._ontology", ontology)
+            monkeypatch.setattr("qpx.core.scores._lookup_cache", {})
+            return ontology
+
+        yield install

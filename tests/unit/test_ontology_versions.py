@@ -4,25 +4,18 @@ import pytest
 
 from qpx.converters.sdrf import SdrfConverter
 from qpx.core import scores
-from qpx.core.ontology import PublicOntology
 
 
 @pytest.fixture(name="loaded_ms_version", params=["4.1.235", None])
-def _loaded_ms_version(request, tmp_path, monkeypatch):
+def _loaded_ms_version(request, local_ms_ontology, monkeypatch):
     """Load a local ontology with an explicit version or no version metadata."""
-    header = f"data-version: {request.param}\n" if request.param else ""
-    path = tmp_path / "psi-ms.obo"
-    path.write_text(
-        header
-        + '\n[Term]\nid: MS:1001492\nname: percolator:score\ndef: "Percolator score." []\n'
-        + '\n[Term]\nid: MS:1000016\nname: scan start time\ndef: "Scan start time." []\n'
-        + '\n[Term]\nid: MS:1001251\nname: Trypsin\ndef: "Trypsin cleavage." []\n'
+    ontology = local_ms_ontology(
+        {"MS:1001492": "percolator:score", "MS:1000016": "scan start time", "MS:1001251": "Trypsin"},
+        version=request.param,
     )
-    with PublicOntology.from_obo(path) as ontology:
-        monkeypatch.setattr(scores, "_ontology", ontology)
-        monkeypatch.setattr(scores, "_lookup_cache", {})
-        monkeypatch.setattr("qpx.core.ontology.PublicOntology", lambda *_args, **_kwargs: ontology)
-        yield request.param
+    monkeypatch.setattr(scores, "_ontology", ontology)
+    monkeypatch.setattr(scores, "_lookup_cache", {})
+    return request.param
 
 
 def test_field_versions_belong_only_to_mapped_ontology(loaded_ms_version):
@@ -39,7 +32,8 @@ def test_field_versions_belong_only_to_mapped_ontology(loaded_ms_version):
         assert by_field[field]["ontology_accession"] is None
         assert by_field[field]["ontology_source"] is None
         assert by_field[field]["ontology_version"] is None
-    assert all(entry["ontology_version"] == loaded_ms_version for entry in scores.field_ontology_entries())
+    for entry in scores.field_ontology_entries():
+        assert entry["ontology_version"] == (loaded_ms_version if entry["ontology_source"] == "MS" else None)
 
 
 def test_score_versions_belong_only_to_mapped_ontology(loaded_ms_version):
@@ -66,20 +60,6 @@ def test_run_versions_use_the_loaded_resource(loaded_ms_version, tmp_path):
         entries = converter.run_ontology_entries()
 
     assert len(entries) == 1
-    assert entries[0]["ontology_accession"] == "MS:1001251"
+    assert entries[0]["field_name"] == "enzymes"
+    assert entries[0]["ontology_accession"] == "MS:1001045"
     assert entries[0]["ontology_version"] == loaded_ms_version
-
-
-def test_unavailable_ontology_does_not_invent_a_version(monkeypatch):
-    """Known mappings remain usable when their resource cannot be loaded."""
-
-    def unavailable():
-        raise FileNotFoundError("PSI-MS resource unavailable")
-
-    monkeypatch.setattr(scores, "_get_ontology", unavailable)
-    monkeypatch.setattr(scores, "_lookup_cache", {})
-    entries = scores.field_ontology_entries(view="feature", resolved_mappings={"rt": "RT", "lfq": "Precursor.Normalised"})
-    entries.extend(scores.score_ontology_entries({"qvalue", "diann_cscore"}))
-
-    assert any(entry["ontology_accession"] == "MS:1002354" for entry in entries)
-    assert all(entry["ontology_version"] is None for entry in entries)

@@ -17,9 +17,10 @@ from qpx.converters.openms_consensus.feature_adapter import (
     pep_of,
     qvalue_of,
 )
-from qpx.converters.openms_consensus.psm_adapter import consensus_psms_to_records
+from qpx.converters.openms_consensus.protein_groups import ProteinGroupIndex
 from tests.converters.test_openms_consensus import (
     _TMT_CONSENSUSXML,
+    _psm_rows,
     _write_multirun_confidence_consensusxml,
 )
 
@@ -98,16 +99,10 @@ def test_streaming_missing_scores_are_not_zero(tmp_path, score, expected):
         str(source), str(tmp_path / "out"), structures=("feature", "psm", "pg"), streaming=True
     )
 
-    for view, field in (("feature", "peptide_qvalue"), ("pg", "global_qvalue")):
+    for view, field in (("feature", "peptide_qvalue"), ("pg", "global_qvalue"), ("psm", "qvalue")):
         rows = pq.read_table(written[view]).to_pylist()
         assert rows
         assert all(row[field] == expected for row in rows)
-    psms = pq.read_table(written["psm"]).to_pylist()
-    assert psms
-    scores = [
-        score["score_value"] for row in psms for score in row["additional_scores"] or [] if score["score_name"] == "q-value"
-    ]
-    assert scores == ([expected] * len(psms) if expected is not None else [])
 
 
 def test_mass_error_ppm_is_computed_from_the_two_mz_values():
@@ -142,7 +137,7 @@ def test_zero_charge_feature_has_no_mass_error(tmp_path):
     records = feature_records_for_cf(
         list(consensus_map)[0],
         map_info,
-        group_map={"P12345": ["P12345"]},
+        group_map=ProteinGroupIndex.from_groups([["P12345"]]),
     )
 
     assert records
@@ -155,7 +150,7 @@ def test_zero_charge_psm_has_no_mass_error(tmp_path):
     path = tmp_path / "zero-charge.consensusXML"
     path.write_text(_TMT_CONSENSUSXML.replace('charge="2"', 'charge="0"'))
 
-    records = consensus_psms_to_records(str(path))
+    records = _psm_rows(tmp_path, path)
 
     assert records
     assert all(record["charge"] == 0 for record in records)
@@ -171,13 +166,13 @@ def test_unique_is_unknown_without_a_resolved_group(tmp_path):
     map_info = feature_map_info(consensus_map)
     consensus_feature = list(consensus_map)[0]
 
-    unresolved = feature_records_for_cf(consensus_feature, map_info, group_map={})
+    unresolved = feature_records_for_cf(consensus_feature, map_info, group_map=ProteinGroupIndex.from_groups([]))
     assert unresolved, "expected at least one feature record"
     for record in unresolved:
         assert record["anchor_protein"] == "P12345", "anchor still resolves from peptide evidence"
         assert record["unique"] is None, "unique must be unknown when no group resolved"
 
-    resolved = feature_records_for_cf(consensus_feature, map_info, group_map={"P12345": ["P12345"]})
+    resolved = feature_records_for_cf(consensus_feature, map_info, group_map=ProteinGroupIndex.from_groups([["P12345"]]))
     assert all(record["unique"] is True for record in resolved), "a resolved group of one is unique"
 
 
@@ -255,7 +250,7 @@ def test_feature_carries_its_protein_groups_qvalue_and_genes(tmp_path, streaming
         """
         SELECT count(*) FROM read_parquet($1) f
         JOIN read_parquet($2) p
-          ON list_sort(list_transform(f.pg_accessions, x -> x.accession)) = list_sort(p.pg_accessions)
+          ON list_sort(list_transform(f.pg_accessions, lambda x: x.accession)) = list_sort(p.pg_accessions)
         WHERE f.pg_global_qvalue IS DISTINCT FROM p.global_qvalue
            OR list_sort(f.gg_names) IS DISTINCT FROM list_sort(p.gg_names)
         """,
@@ -415,8 +410,8 @@ def test_pg_names_come_from_uniprot_entry_names(tmp_path, streaming):
         .execute("SELECT DISTINCT pg_accessions, pg_names FROM read_parquet($1)", [str(written["pg"])])
         .fetchall()
     }
-    assert names[("sp|P11111|AAA_HUMAN", "sp|P22222|BBB_HUMAN")] in (["AAA_HUMAN", "BBB_HUMAN"], ["BBB_HUMAN", "AAA_HUMAN"])
-    assert names[("sp|P11111|AAA_HUMAN", "sp|P33333|CCC_HUMAN")] in (["AAA_HUMAN", "CCC_HUMAN"], ["CCC_HUMAN", "AAA_HUMAN"])
+    assert names[("P11111", "P22222")] in (["AAA_HUMAN", "BBB_HUMAN"], ["BBB_HUMAN", "AAA_HUMAN"])
+    assert names[("P11111", "P33333")] in (["AAA_HUMAN", "CCC_HUMAN"], ["CCC_HUMAN", "AAA_HUMAN"])
 
 
 @pytest.mark.parametrize("streaming", [False, True])

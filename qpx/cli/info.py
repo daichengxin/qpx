@@ -17,7 +17,14 @@ from typing import Optional
 
 import click
 
+from qpx.cli.renamed import DATASET_PATH, RenamedCommand, RenamedGroup
+from qpx.dataset import Dataset
+
 logger = logging.getLogger("qpx.cli.info")
+
+# Derived from the canonical registry so a new structure cannot be supported
+# by the library while the CLI silently rejects it (bigbio/qpx#289).
+_VALID_STRUCTURES = Dataset.structure_names()
 
 
 # ---------------------------------------------------------------------------
@@ -25,9 +32,10 @@ logger = logging.getLogger("qpx.cli.info")
 # ---------------------------------------------------------------------------
 
 
-@click.group(invoke_without_command=True)
+@click.group(invoke_without_command=True, cls=RenamedGroup, renamed=DATASET_PATH)
 @click.option(
-    "--dataset-path",
+    "--dataset",
+    "dataset_path",
     help="Path to a QPX dataset directory",
     type=click.Path(exists=True, file_okay=False, path_type=Path),
 )
@@ -42,11 +50,13 @@ def info(ctx, dataset_path: Optional[Path], verbose: bool):
     \b
     Examples:
         # Show dataset summary
-        qpxc info --dataset-path ./PXD014414
+        qpxc info --dataset ./PXD014414
 
+    \b
         # Show schema for a specific structure
-        qpxc info schema --dataset-path ./PXD014414 --structure feature
+        qpxc info schema --dataset ./PXD014414 --view feature
 
+    \b
         # Show Parquet footer metadata
         qpxc info metadata --file ./PXD014414/data.feature.parquet
     """
@@ -61,7 +71,7 @@ def info(ctx, dataset_path: Optional[Path], verbose: bool):
     # If no subcommand given, show the dataset summary
     if ctx.invoked_subcommand is None:
         if dataset_path is None:
-            raise click.ClickException("Please provide --dataset-path or use a subcommand (schema, metadata).")
+            raise click.ClickException("Please provide --dataset or use a subcommand (schema, metadata).")
         _show_dataset_summary(dataset_path, verbose)
 
 
@@ -73,7 +83,6 @@ def info(ctx, dataset_path: Optional[Path], verbose: bool):
 def _show_dataset_summary(dataset_path: Path, verbose: bool):
     """Print a human-readable summary of a QPX dataset."""
     import qpx
-    from qpx.core.parquet_io import parquet_row_count
 
     click.echo(f"QPX Dataset: {dataset_path.resolve()}")
     click.echo("=" * 60)
@@ -94,15 +103,11 @@ def _show_dataset_summary(dataset_path: Path, verbose: bool):
         total_rows = 0
         for name in sorted(structures):
             struct = ds._structures[name]
-            file_path = struct._file_path
-
-            try:
-                rows = parquet_row_count(file_path)
-            except Exception:
-                rows = struct.count()
+            # Counts every shard or partition of the view, not just the first file.
+            rows = struct.count()
 
             total_rows += rows
-            rel_path = file_path.name
+            rel_path = struct.file_paths[0].name
             click.echo(f"  {name:<15} {rows:>12,} {rel_path}")
 
         click.echo(f"  {'-' * 15} {'-' * 12}")
@@ -130,35 +135,24 @@ def _show_dataset_summary(dataset_path: Path, verbose: bool):
 # ---------------------------------------------------------------------------
 
 
-@info.command("schema")
+@info.command("schema", cls=RenamedCommand, renamed={**DATASET_PATH, "--structure": "--view"})
 @click.option(
-    "--dataset-path",
+    "--dataset",
+    "dataset_path",
     help="Path to a QPX dataset directory",
     type=click.Path(exists=True, file_okay=False, path_type=Path),
 )
 @click.option(
     "--file",
     "file_path",
-    help="Path to a single Parquet file (alternative to --dataset-path)",
+    help="Path to a single Parquet file (alternative to --dataset)",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
 )
 @click.option(
-    "--structure",
-    help="QPX data structure name (when using --dataset-path)",
-    type=click.Choice(
-        [
-            "psm",
-            "feature",
-            "pg",
-            "mz",
-            "sample",
-            "run",
-            "dataset",
-            "ontology",
-            "provenance",
-        ],
-        case_sensitive=False,
-    ),
+    "--view",
+    "structure",
+    help="QPX view name (when using --dataset)",
+    type=click.Choice(_VALID_STRUCTURES, case_sensitive=False),
 )
 @click.option(
     "--canonical",
@@ -183,13 +177,15 @@ def info_schema_cmd(
     \b
     Examples:
         # Schema from a dataset structure
-        qpxc info schema --dataset-path ./PXD014414 --structure feature
+        qpxc info schema --dataset ./PXD014414 --view feature
 
+    \b
         # Schema from a standalone Parquet file
         qpxc info schema --file ./data.feature.parquet
 
+    \b
         # Canonical QPX schema (from code)
-        qpxc info schema --structure feature --canonical
+        qpxc info schema --view feature --canonical
     """
     if verbose:
         logging.getLogger().setLevel(logging.DEBUG)
@@ -230,7 +226,7 @@ def info_schema_cmd(
                 click.echo()
         return
 
-    raise click.ClickException("Provide --dataset-path (+ optional --structure), --file, or --structure --canonical.")
+    raise click.ClickException("Provide --dataset (+ optional --view), --file, or --view --canonical.")
 
 
 def _show_file_schema(file_path: Path):
@@ -249,37 +245,14 @@ def _show_file_schema(file_path: Path):
 
 
 def _show_canonical_schema(structure: str):
-    """Display the canonical QPX schema from the schema class definitions."""
-    from qpx.core.data import (
-        PG,
-        PSM,
-        DatasetMeta,
-        Feature,
-        MzSpectra,
-        Ontology,
-        Provenance,
-        Run,
-        Sample,
-    )
+    """Display the canonical QPX schema from its YAML definition."""
+    from qpx.core.data.loader import load_schema
 
-    class_map = {
-        "psm": PSM,
-        "feature": Feature,
-        "pg": PG,
-        "mz": MzSpectra,
-        "sample": Sample,
-        "run": Run,
-        "dataset": DatasetMeta,
-        "ontology": Ontology,
-        "provenance": Provenance,
-    }
-
-    cls = class_map.get(structure)
-    if cls is None:
+    if structure not in _VALID_STRUCTURES:
         raise click.ClickException(f"Unknown structure: {structure}")
 
     try:
-        schema = cls.schema()
+        schema = load_schema(structure).get_arrow_schema()
     except (AttributeError, TypeError) as e:
         raise click.ClickException(f"Cannot retrieve canonical schema for '{structure}': {e}")
 
@@ -299,7 +272,7 @@ def _show_canonical_schema(structure: str):
 # ---------------------------------------------------------------------------
 
 
-@info.command("metadata")
+@info.command("metadata", cls=RenamedCommand, renamed=DATASET_PATH)
 @click.option(
     "--file",
     "file_path",
@@ -307,7 +280,8 @@ def _show_canonical_schema(structure: str):
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
 )
 @click.option(
-    "--dataset-path",
+    "--dataset",
+    "dataset_path",
     help="Path to a QPX dataset directory (shows metadata for all files)",
     type=click.Path(exists=True, file_okay=False, path_type=Path),
 )
@@ -329,8 +303,9 @@ def info_metadata_cmd(
         # Single file
         qpxc info metadata --file ./data.feature.parquet
 
+    \b
         # All files in a dataset
-        qpxc info metadata --dataset-path ./PXD014414
+        qpxc info metadata --dataset ./PXD014414
     """
     if verbose:
         logging.getLogger().setLevel(logging.DEBUG)
@@ -354,7 +329,7 @@ def info_metadata_cmd(
                 click.echo()
         return
 
-    raise click.ClickException("Provide --file or --dataset-path.")
+    raise click.ClickException("Provide --file or --dataset.")
 
 
 def _show_parquet_metadata(file_path: Path):

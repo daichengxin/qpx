@@ -1,17 +1,21 @@
-"""CDAP converter constants -- channel definitions, modification masses, decoy prefix.
+"""CDAP converter constants -- channel definitions, decoy prefix.
 
 The CPTAC ``.psm`` tab-separated files produced by CDAP (Common Data Analysis
 Pipeline) contain TMT/iTRAQ reporter ion intensities inline with PSM-level
 identification data.  Constants in this module summarise:
 
     * Reporter-ion channel naming variants observed across all 91 CPTAC studies.
-    * Modification delta-mass patterns and their UNIMOD accessions.
     * Decoy protein prefix used by CDAP (``XXX_``).
+
+Modification delta masses are resolved to Unimod accessions by
+:func:`qpx.converters.ptm.mass_to_unimod` (see ``peptidoform.py``).
 
 Source survey: ``/home/shenyufei/.windsurf/plans/cdap-psm-survey-77e878.md``.
 """
 
 from __future__ import annotations
+
+from sdrf_pipelines.converters.channel_map import CHANNEL_LABELS
 
 # ---------------------------------------------------------------------------
 # Channel definitions (5 patterns observed across 91 studies)
@@ -71,80 +75,20 @@ CHANNEL_DEFS: dict[str, list[str]] = {
     "iTRAQ4": ["iTRAQ114", "iTRAQ115", "iTRAQ116", "iTRAQ117"],
 }
 
-# Meta columns (skip when extracting data channels). Match by suffix because the
-# prefix follows the same TMTxx/iTRAQ pattern as data channels.
-META_SUFFIXES: tuple[str, ...] = ("Flags", "FractionOfTotalAb", "TotalAb")
+_PLEX_OF_CHANNEL_DEF = {"TMT10": "tmt10plex", "TMT11": "tmt11plex", "TMT18": "tmt18plex", "iTRAQ4": "itraq4plex"}
 
-# Stand-alone legacy meta column found in 6 TMT10 studies.
-EXTRA_META_COLUMNS: tuple[str, ...] = ("TMTFlags",)
-
-# ---------------------------------------------------------------------------
-# Modification masses -> UNIMOD accessions
-# ---------------------------------------------------------------------------
-
-# N-term/Lys label tag masses. Used to identify and strip the labelling
-# modification when computing the stripped ``sequence`` field.  Values map the
-# delta-mass token (as it appears in ``PeptideSequence``) to the UNIMOD id.
-LABEL_TAG_MASSES: dict[str, int] = {
-    "+229.163": 737,  # TMT6/10/11
-    "+304.207": 730,  # TMTpro / TMT18
-    "+144.102": 214,  # iTRAQ4
-}
-
-# Variable / fixed PTM masses found in the survey, in addition to the label
-# tags above. Mass strings are kept as the literal token CDAP emits so that the
-# parser can compare without round-tripping floats.
-PTM_MASSES: dict[str, int] = {
-    "+57.021": 4,  # Carbamidomethyl (fixed on C)
-    "+79.966": 21,  # Phospho (S/T/Y)
-    "+15.995": 35,  # Oxidation (M)
-    "+42.011": 1,  # Acetyl (N-term/K)
-    "+42.010": 1,  # Acetyl (mass-quantisation variant)
-    "+114.043": 121,  # GlyGly (K) -- Ubiquitylation remnant
-    "+0.984": 7,  # Deamidation (N/Q)
-    "-17.027": 28,  # Gln->pyro-Glu (N-term Q)
-}
-
-# Combined lookup used by ``peptidoform.py``; preserves the label-vs-PTM split
-# so that callers can choose to strip labels but keep PTMs.
-ALL_MOD_MASSES: dict[str, int] = {**LABEL_TAG_MASSES, **PTM_MASSES}
+# CDAP column -> canonical SDRF label, by position in the plex: TMT10 ch10 is
+# ``TMT131`` but TMT11 ch10 is ``TMT131N``, and CDAP's ``126C`` is ``TMT126``.
+CANONICAL_LABELS: dict[str, str] = {
+    column: CHANNEL_LABELS[_PLEX_OF_CHANNEL_DEF[plex]][position]
+    for plex, columns in CHANNEL_DEFS.items()
+    if plex in _PLEX_OF_CHANNEL_DEF
+    for position, column in enumerate(columns, start=1)
+} | {"TMTXX-132N": "TMT132N", "TMTXX-132C": "TMT132C"}
 
 # ---------------------------------------------------------------------------
-# Decoy / core column definitions
+# Decoy definitions
 # ---------------------------------------------------------------------------
 
 # CDAP marks decoy hits with this fixed prefix on every accession.
 DECOY_PREFIX: str = "XXX_"
-
-# Core columns guaranteed to exist in all 91 surveyed studies.
-CORE_COLUMNS: tuple[str, ...] = (
-    "FileName",
-    "ScanNum",
-    "QueryPrecursorMz",
-    "OriginalPrecursorMz",
-    "PrecursorError(ppm)",
-    "QueryCharge",
-    "OriginalCharge",
-    "PrecursorScanNum",
-    "PeptideSequence",
-    "AmbiguousMatch",
-    "Protein",
-    "DeNovoScore",
-    "MSGFScore",
-    "Evalue",
-    "Qvalue",
-    "PepQvalue",
-    "PrecursorPurity",
-    "FractionDecomposition",
-)
-
-# Optional columns present in most -- but not all -- studies.
-OPTIONAL_COLUMNS: tuple[str, ...] = (
-    "HCDEnergy",
-    "PrecursorArea",
-    "PrecursorRelAb",
-    "RTAtPrecursorHalfElution",
-    "PhosphoRSPeptide",
-    "nPhospho",
-    "FullyLocalized",
-)

@@ -3,6 +3,8 @@
 import pyarrow.parquet as pq
 import pytest
 
+from qpx.converters.localization import parse_site_probabilities
+
 # ---------------------------------------------------------------------------
 # ProForma conversion unit tests
 # ---------------------------------------------------------------------------
@@ -60,6 +62,77 @@ class TestMaxQuantToProforma:
         result = to_proforma("_PEPTS(Phospho (STY))IDEK_")
         assert result == "PEPTS[UNIMOD:21]IDEK"
 
+    @pytest.mark.parametrize(
+        ("modified_sequence", "expected"),
+        [
+            # Names the hand-written map did not hold
+            ("_PEPK(GlyGly (K))R_", "PEPK[UNIMOD:121]R"),
+            ("_PEPK(Acetyl (K))R_", "PEPK[UNIMOD:1]R"),
+            ("_(Acetyl (N-term))PEPK_", "[UNIMOD:1]-PEPK"),
+            ("_(Glu->pyro-Glu)EPEPK_", "[UNIMOD:27]-EPEPK"),
+            ("_PEPS(Phospho (ST))K_", "PEPS[UNIMOD:21]K"),
+            ("_PEPN(Hex(5)HexNAc(2) (N))K_", "PEPN[UNIMOD:137]K"),
+            # Names the map gave the wrong accession
+            ("_(TMTpro (N-term))PEPK(TMTpro (K))_", "[UNIMOD:2016]-PEPK[UNIMOD:2016]"),
+            ("_(TMT16plex (N-term))PEPK(TMT16plex (K))_", "[UNIMOD:2016]-PEPK[UNIMOD:2016]"),
+            ("_(iTRAQ8plex (N-term))PEPK(iTRAQ8plex (K))_", "[UNIMOD:730]-PEPK[UNIMOD:730]"),
+            ("_(Pyro-glu from E)EPEPK_", "[UNIMOD:27]-EPEPK"),
+            # Names the map already resolved
+            ("_(TMT10plex (N-term))PEPK(TMT10plex (K))_", "[UNIMOD:737]-PEPK[UNIMOD:737]"),
+            ("_(iTRAQ4plex (N-term))PEPK(iTRAQ4plex (K))_", "[UNIMOD:214]-PEPK[UNIMOD:214]"),
+            ("_PEPN(Deamidation (NQ))Q(Deamidation (NQ))K_", "PEPN[UNIMOD:7]Q[UNIMOD:7]K"),
+            ("_(Gln->pyro-Glu)QPEPK_", "[UNIMOD:28]-QPEPK"),
+            ("_PEPK(Methyl (KR))R(Dimethyl (KR))K(Trimethyl (K))_", "PEPK[UNIMOD:34]R[UNIMOD:36]K[UNIMOD:37]"),
+            ("_(Formyl (Protein N-term))PEPK_", "[UNIMOD:122]-PEPK"),
+            ("_(UniMod:35)PEPK_", "[UNIMOD:35]-PEPK"),
+            # A C-terminal name follows the last residue but modifies the C-terminus
+            ("_PEPTIDEK(Amidated (Protein C-term))_", "PEPTIDEK-[UNIMOD:2]"),
+            ("_(Acetyl (Protein N-term))PEPK(Amidated (C-term))_", "[UNIMOD:1]-PEPK-[UNIMOD:2]"),
+        ],
+    )
+    def test_names_resolve_through_unimod(self, modified_sequence, expected):
+        from qpx.converters.maxquant.constants import to_proforma
+
+        assert to_proforma(modified_sequence) == expected
+
+    def test_signed_mass_name(self):
+        """A mass in place of a name is resolved like a FragPipe mass, else kept as the mass."""
+        from qpx.converters.maxquant.constants import to_proforma
+
+        assert to_proforma("_PEPM(+15.9949)K_") == "PEPM[UNIMOD:35]K"
+        assert to_proforma("_PEPM(+999.1234)K_") == "PEPM[+999.1234]K"
+
+    def test_unknown_name_is_bracket_safe_and_logged(self, caplog):
+        """An unknown name stays a name, without square brackets that would end the ProForma tag."""
+        from qpx.converters.maxquant.constants import to_proforma
+
+        with caplog.at_level("WARNING", logger="qpx.converters.ptm"):
+            assert to_proforma("_PEPK(Odd[1] (K))R_") == "PEPK[Odd(1) (K)]R"
+        assert "Odd[1] (K)" in caplog.text
+
+    def test_fixed_mods_written_inline(self):
+        from qpx.converters.maxquant.constants import to_proforma
+
+        fixed = (("UNIMOD:4", "C", ""), ("UNIMOD:737", "", "N"), ("UNIMOD:737", "K", ""))
+        assert to_proforma("_ACM(Oxidation (M))K_", fixed) == "[UNIMOD:737]-AC[UNIMOD:4]M[UNIMOD:35]K[UNIMOD:737]"
+        # A blocked N-terminus takes no label.
+        assert to_proforma("_(Acetyl (Protein N-term))ACK_", fixed) == "[UNIMOD:1]-AC[UNIMOD:4]K[UNIMOD:737]"
+
+    def test_fixed_mods_from_sdrf_and_parameters(self, tmp_path):
+        from qpx.converters.maxquant.constants import parameters_fixed_mods, sdrf_fixed_mods
+
+        entries = [
+            {"accession": "UNIMOD:4", "name": "Carbamidomethyl", "fixed": True, "position": None, "target_amino_acid": "C"},
+            {"accession": "", "name": "TMT6plex", "fixed": True, "position": "Any N-term", "target_amino_acid": None},
+            {"accession": "UNIMOD:35", "name": "Oxidation", "fixed": False, "position": None, "target_amino_acid": "M"},
+        ]
+        # TMT6plex is a quantification label: it comes from the SDRF channel labels instead.
+        assert sdrf_fixed_mods(entries) == (("UNIMOD:4", "C", ""),)
+        params = tmp_path / "parameters.txt"
+        params.write_text("Parameter\tValue\nFixed modifications\tCarbamidomethyl (C);TMTpro (K)\n")
+        assert parameters_fixed_mods(params) == (("UNIMOD:4", "C", ""), ("UNIMOD:2016", "K", ""))
+        assert parameters_fixed_mods(tmp_path / "missing.txt") == ()
+
 
 class TestFragPipeToProforma:
     """Test to_proforma() from fragpipe.constants builds ProForma from sequence + mods."""
@@ -82,18 +155,68 @@ class TestFragPipeToProforma:
         assert result == "[UNIMOD:1]-PEPTIDEK"
 
     def test_cterm(self):
-        """Preserve a FragPipe C-terminal token and its terminal position."""
+        """Preserve a FragPipe C-terminal token and its terminal position.
+
+        -0.9840 Da on the C-terminus is Unimod's C-terminal amidation (UNIMOD:2).
+        """
         from qpx.converters.fragpipe.constants import to_modifications
 
         peptidoform, modifications = to_modifications("C-term(-0.9840)", "PEPTIDEK")
-        assert peptidoform == "PEPTIDEK-[-0.984]"
+        assert peptidoform == "PEPTIDEK-[UNIMOD:2]"
         assert modifications == [
             {
-                "name": "CHEMMOD:-0.984",
+                "name": "Amidated",
+                "accession": "UNIMOD:2",
+                "positions": [{"position": 9, "amino_acid": None, "scores": None}],
+            }
+        ]
+
+    def test_cterm_unknown_mass(self):
+        """A C-terminal mass without a Unimod entry keeps its mass and terminal position."""
+        from qpx.converters.fragpipe.constants import to_modifications
+
+        peptidoform, modifications = to_modifications("C-term(-1.2345)", "PEPTIDEK")
+        assert peptidoform == "PEPTIDEK-[-1.2345]"
+        assert modifications == [
+            {
+                "name": "-1.2345",
                 "accession": None,
                 "positions": [{"position": 9, "amino_acid": None, "scores": None}],
             }
         ]
+
+    @pytest.mark.parametrize(
+        ("mass", "accession"),
+        [("229.1629", 737), ("304.2071", 2016), ("144.1021", 214), ("304.2054", 730)],
+    )
+    def test_isobaric_labels(self, mass, accession):
+        """TMT6plex, TMTpro, iTRAQ4plex and iTRAQ8plex on the N-terminus and Lys get their own accession.
+
+        The hand-written table returned Cysteinyl (UNIMOD:312) for TMT and
+        Ammonia-loss (UNIMOD:385) for TMTpro and iTRAQ8plex.
+        """
+        from qpx.converters.fragpipe.constants import to_proforma
+
+        result = to_proforma(f"N-term({mass}), 8K({mass})", "PEPTIDEK")
+        assert result == f"[UNIMOD:{accession}]-PEPTIDEK[UNIMOD:{accession}]"
+
+    @pytest.mark.parametrize(
+        ("assigned", "sequence", "expected"),
+        [
+            # Butyryl (UNIMOD:1289) and Crotonaldehyde (UNIMOD:253) weigh the same on Lys
+            ("4K(70.0419)", "PEPK", "PEPK[UNIMOD:1289]"),
+            # Isovaleryl, 2-methylbutyryl and Pentanoyl weigh the same on Lys: no accession
+            ("4K(84.0575)", "PEPK", "PEPK[+84.0575]"),
+            # Unimod has no phosphate on Ala; OpenMS' own PhosphoDecoy (99913) is not Unimod
+            ("1A(79.9663)", "APEPK", "A[+79.9663]PEPK"),
+            # OpenMS' CUSTOM0 (99900) is not Unimod
+            ("2E(1.0078)", "PEPK", "PE[+1.0078]PK"),
+        ],
+    )
+    def test_masses_resolve_to_unimod_accessions_only(self, assigned, sequence, expected):
+        from qpx.converters.fragpipe.constants import to_proforma
+
+        assert to_proforma(assigned, sequence) == expected
 
     def test_multiple_mods(self):
         from qpx.converters.fragpipe.constants import to_proforma
@@ -113,6 +236,56 @@ class TestFragPipeToProforma:
         # Mass that doesn't match any known UNIMOD
         result = to_proforma("5X(999.1234)", "PEPTXIDEK")
         assert result == "PEPTX[+999.1234]IDEK"
+
+
+class TestSpectronautToProforma:
+    """Spectronaut ``EG.ModifiedSequence`` names resolve through Unimod."""
+
+    @pytest.mark.parametrize(
+        ("modified_sequence", "expected"),
+        [
+            ("_PIGLC[Carbamidomethyl (C)]IAPVLAAK_", "PIGLC[UNIMOD:4]IAPVLAAK"),
+            ("_[Acetyl (Protein N-term)]M[Oxidation (M)]PEPK_", "[UNIMOD:1]-M[UNIMOD:35]PEPK"),
+            ("_PEPS[Phospho (STY)]K_", "PEPS[UNIMOD:21]K"),
+            ("_PEPK[GlyGly (K)]R_", "PEPK[UNIMOD:121]R"),
+            ("_PEPN[Deamidated (NQ)]K_", "PEPN[UNIMOD:7]K"),
+            ("_PEPK[Methylation (KR)]R_", "PEPK[UNIMOD:34]R"),
+            ("_[Formylation (Protein N-term)]PEPK_", "[UNIMOD:122]-PEPK"),
+            ("_[TMT6plex (Protein N-term)]PEPK[TMT6plex (K)]_", "[UNIMOD:737]-PEPK[UNIMOD:737]"),
+            # TMTpro was mapped to TMT6plex (UNIMOD:737), 75.04 Da per label too light
+            ("_[TMTpro (Protein N-term)]PEPK[TMTpro (K)]_", "[UNIMOD:2016]-PEPK[UNIMOD:2016]"),
+            # A C-terminal name follows the last residue but modifies the C-terminus
+            ("_PEPTIDEK[Amidated (Protein C-term)]_", "PEPTIDEK-[UNIMOD:2]"),
+        ],
+    )
+    def test_names_resolve_through_unimod(self, modified_sequence, expected):
+        from qpx.converters.spectronaut.constants import to_proforma
+
+        assert to_proforma(modified_sequence) == expected
+
+    def test_cterm_name_position_matches_fragpipe(self):
+        """Spectronaut, MaxQuant and FragPipe put a C-terminal amidation on the C-terminus, position 9."""
+        from qpx.converters.fragpipe.constants import to_modifications as fragpipe_modifications
+        from qpx.converters.maxquant.constants import to_proforma as maxquant_proforma
+        from qpx.converters.ptm import from_proforma
+        from qpx.converters.spectronaut.constants import to_modifications as spectronaut_modifications
+
+        expected = fragpipe_modifications("C-term(-0.9840)", "PEPTIDEK")
+        assert expected[1][0]["positions"] == [{"position": 9, "amino_acid": None, "scores": None}]
+        assert spectronaut_modifications("_PEPTIDEK[Amidated (Protein C-term)]_", "PEPTIDEK") == expected
+        maxquant = maxquant_proforma("_PEPTIDEK(Amidated (Protein C-term))_")
+        assert from_proforma(maxquant, "PEPTIDEK") == expected
+
+    def test_tmtpro_precursor_mz(self):
+        """The precursor m/z of a TMTpro peptide matches pyopenms."""
+        import pyopenms as oms
+
+        from qpx.converters.ptm import compute_precursor_mz
+        from qpx.converters.spectronaut.constants import to_proforma
+
+        expected = oms.AASequence.fromString("(TMTpro)PEPTIDEK(TMTpro)").getMZ(2)
+        peptidoform = to_proforma("_[TMTpro (Protein N-term)]PEPTIDEK[TMTpro (K)]_")
+        assert compute_precursor_mz(peptidoform, 2) == pytest.approx(expected, abs=1e-4)
 
 
 class TestDiannToProforma:
@@ -139,6 +312,12 @@ class TestDiannToProforma:
         result = to_proforma("(UniMod:1)PEPTM(UniMod:35)IDEC(UniMod:4)K")
         assert result == "[UNIMOD:1]-PEPTM[UNIMOD:35]IDEC[UNIMOD:4]K"
 
+    def test_library_decoy_prefix_is_not_a_residue(self):
+        """DIA-NN 2.x marks a library decoy with ^, which is not a residue."""
+        from qpx.converters.diann.constants import to_proforma
+
+        assert to_proforma("^(UniMod:1)MEPSM(UniMod:35)K") == "[UNIMOD:1]-MEPSM[UNIMOD:35]K"
+
 
 # ---------------------------------------------------------------------------
 # FragPipe adapter tests
@@ -146,6 +325,8 @@ class TestDiannToProforma:
 
 
 class TestFragPipeFeatureAdapter:
+    _RUNS = {"experiment_1": ["run_1"], "experiment_2": ["run_2"]}
+
     def _write_ion_tsv(self, tmp_path):
         """Write a minimal combined_ion.tsv."""
         tsv = tmp_path / "combined_ion.tsv"
@@ -177,7 +358,7 @@ class TestFragPipeFeatureAdapter:
         tsv = self._write_ion_tsv(tmp_path)
         output = tmp_path / "test.feature.parquet"
         with FragPipeFeatureAdapter() as adapter:
-            adapter.convert(feature_path=str(tsv), output_path=str(output))
+            adapter.convert(feature_path=str(tsv), output_path=str(output), experiment_to_runs=self._RUNS)
         assert output.exists()
         table = pq.read_table(output)
         # row1 -> 2 experiments (1000 + 2000), row2 -> 1 experiment (3000, experiment_2 = 0)
@@ -198,7 +379,7 @@ class TestFragPipeFeatureAdapter:
         )
         output = tmp_path / "test.feature.parquet"
         with FragPipeFeatureAdapter() as adapter:
-            adapter.convert(feature_path=str(tsv), output_path=str(output))
+            adapter.convert(feature_path=str(tsv), output_path=str(output), experiment_to_runs=self._RUNS)
 
         table = pq.read_table(output)
         assert set(table.column("quantification_unit_id").to_pylist()) == {"experiment_1"}
@@ -213,7 +394,7 @@ class TestFragPipeFeatureAdapter:
         output = tmp_path / "test.feature.parquet"
         with FragPipeFeatureAdapter() as adapter:
             with pytest.raises(ValueError, match="combined_peptide.tsv.*peptide-level.*combined_ion.tsv"):
-                adapter.convert(feature_path=str(tsv), output_path=str(output))
+                adapter.convert(feature_path=str(tsv), output_path=str(output), experiment_to_runs=self._RUNS)
         assert not output.exists()
 
     def test_ion_modifications_parsed(self, tmp_path):
@@ -222,7 +403,7 @@ class TestFragPipeFeatureAdapter:
         tsv = self._write_ion_tsv(tmp_path)
         output = tmp_path / "test.feature.parquet"
         with FragPipeFeatureAdapter() as adapter:
-            adapter.convert(feature_path=str(tsv), output_path=str(output))
+            adapter.convert(feature_path=str(tsv), output_path=str(output), experiment_to_runs=self._RUNS)
         table = pq.read_table(output)
         # The second peptide (ANOTHERK) has mods, appears in experiment_1 only
         df = table.to_pandas()
@@ -239,7 +420,7 @@ class TestFragPipeFeatureAdapter:
         tsv = self._write_ion_tsv(tmp_path)
         output = tmp_path / "test.feature.parquet"
         with FragPipeFeatureAdapter() as adapter:
-            adapter.convert(feature_path=str(tsv), output_path=str(output))
+            adapter.convert(feature_path=str(tsv), output_path=str(output), experiment_to_runs=self._RUNS)
         table = pq.read_table(output)
         df = table.to_pandas()
 
@@ -297,85 +478,86 @@ class TestFragPipePsmAdapter:
         assert peptidoform == "PEPTM[UNIMOD:35]IDEK"
 
 
-class TestMaxQuantPhosphoProbabilities:
-    """Test parse_phospho_probabilities from maxquant.constants."""
+class TestSiteProbabilities:
+    """parse_site_probabilities reads MaxQuant's <mod> Probabilities and PTMProphet's columns."""
 
     def test_basic_phospho(self):
-        from qpx.converters.maxquant.constants import parse_phospho_probabilities
+        assert parse_site_probabilities("_PEPS(0.95)T(0.03)Y(0.02)K_", "PEPSTYK") == {4: 0.95, 5: 0.03, 6: 0.02}
 
-        result = parse_phospho_probabilities("_PEPS(0.95)T(0.03)Y(0.02)K_")
-        assert result is not None
-        # S is at position 4, T at 5, Y at 6 (1-indexed)
-        assert 4 in result
-        assert result[4][0]["score_value"] == 0.95
-        assert result[4][0]["score_name"] == "phospho_sty_probability"
-
-    def test_zero_probabilities_excluded(self):
-        from qpx.converters.maxquant.constants import parse_phospho_probabilities
-
-        result = parse_phospho_probabilities("_PEPS(1.0)T(0)Y(0)K_")
-        assert result is not None
-        assert 4 in result  # S(1.0) -> position 4
-        assert 5 not in result  # T(0) excluded
-        assert 6 not in result  # Y(0) excluded
+    def test_ptmprophet_termini(self):
+        assert parse_site_probabilities("n(0.75)PEPTK(0.2)c(0.05)", "PEPTK") == {0: 0.75, 5: 0.2, 6: 0.05}
 
     def test_empty_string(self):
-        from qpx.converters.maxquant.constants import parse_phospho_probabilities
-
-        assert parse_phospho_probabilities("") is None
-        assert parse_phospho_probabilities(None) is None
+        assert parse_site_probabilities("", "PEPK") == {}
+        assert parse_site_probabilities(None, "PEPK") == {}
 
     def test_no_probabilities(self):
-        from qpx.converters.maxquant.constants import parse_phospho_probabilities
+        assert parse_site_probabilities("_PEPTIDEK_", "PEPTIDEK") == {}
 
-        # No parenthetical probabilities -> None
-        assert parse_phospho_probabilities("_PEPTIDEK_") is None
+    def test_other_sequence(self):
+        assert parse_site_probabilities("S(1.0)PEP", "PEPS") == {}
+
+    def test_unknown_name_keeps_psm_peptidoform_and_phospho_site(self):
+        """A name with parentheses stays one tag in the PSM peptidoform; later positions do not shift.
+
+        The PSM adapter re-parses the feature peptidoform with ``from_proforma``,
+        which turned ``K[RGG (K)]`` into ``K[RGG [K]]``: an extra modification
+        and every later position one residue too far (the phosphate on S5
+        reported on T6, and T6 marked as the assigned candidate).
+        """
+        from qpx.converters.localization import localize_modifications
+        from qpx.converters.maxquant.constants import localization_sites, to_proforma
+        from qpx.converters.ptm import from_proforma
+
+        sequence = "AAKPSTK"
+        feature_peptidoform = to_proforma("_AAK(RGG (K))PS(Phospho (STY))TK_")
+        row = {"Phospho (STY) Probabilities": "_AAKPS(0.9)T(0.1)K_"}
+        sites = localization_sites(row, [("Phospho (STY) Probabilities", "Phospho (STY)")], sequence)
+        psm_peptidoform, modifications = from_proforma(feature_peptidoform, sequence)
+        modifications, candidates = localize_modifications(modifications, sequence, sites)
+
+        assert feature_peptidoform == psm_peptidoform == "AAK[RGG (K)]PS[UNIMOD:21]TK"
+        placed = {mod["name"]: [(p["position"], p["amino_acid"]) for p in mod["positions"]] for mod in modifications}
+        assert placed == {"RGG (K)": [(3, "K")], "Phospho": [(5, "S")]}
+        assigned = [(c["position"], c["amino_acid"]) for c in candidates if c["assigned"]]
+        assert assigned == [(5, "S")]
 
 
-class TestMzIdentMLBuildPeptidoform:
-    """Test _build_peptidoform from mzidentml.psm_adapter."""
+class TestMzIdentMLPeptidoform:
+    """Peptidoforms built from mzIdentML Modification elements."""
 
-    def test_no_modifications(self):
-        from qpx.converters.mzidentml.psm_adapter import _build_peptidoform
+    @staticmethod
+    def _parse(sequence, *modifications):
+        from xml.etree.ElementTree import fromstring
 
-        assert _build_peptidoform("PEPTIDEK", None) == "PEPTIDEK"
+        from qpx.converters.mzidentml.psm_adapter import MzIdentMLPsmAdapter
+        from qpx.converters.ptm import build_proforma
+
+        ns = "http://psidev.info/psi/pi/mzIdentML/1.2"
+        body = "".join(
+            f'<Modification location="{loc}" monoisotopicMassDelta="{mass}"><cvParam accession="{acc}" name="{name}"/></Modification>'
+            for loc, mass, acc, name in modifications
+        )
+        pep = fromstring(f'<Peptide xmlns="{ns}"><PeptideSequence>{sequence}</PeptideSequence>{body}</Peptide>')
+        mods, _, tags = MzIdentMLPsmAdapter._parse_peptide_modifications(pep, ns, sequence)
+        return build_proforma(sequence, tags), mods
 
     def test_unimod_modification(self):
-        from qpx.converters.mzidentml.psm_adapter import _build_peptidoform
-
-        mods = [
-            {
-                "name": "Oxidation",
-                "accession": "UNIMOD:35",
-                "positions": [{"position": 5, "amino_acid": "M", "scores": None}],
-            }
-        ]
-        assert _build_peptidoform("PEPTMIDEK", mods) == "PEPTM[UNIMOD:35]IDEK"
+        assert self._parse("PEPTMIDEK", (5, 15.994915, "UNIMOD:35", "Oxidation"))[0] == "PEPTM[UNIMOD:35]IDEK"
 
     def test_nterm_modification(self):
-        from qpx.converters.mzidentml.psm_adapter import _build_peptidoform
+        assert self._parse("PEPTIDEK", (0, 42.010565, "UNIMOD:1", "Acetyl"))[0] == "[UNIMOD:1]-PEPTIDEK"
 
-        mods = [
-            {
-                "name": "Acetyl",
-                "accession": "UNIMOD:1",
-                "positions": [{"position": 0, "amino_acid": None, "scores": None}],
-            }
-        ]
-        assert _build_peptidoform("PEPTIDEK", mods) == "[UNIMOD:1]-PEPTIDEK"
+    def test_psi_mod_accession_maps_to_unimod(self):
+        assert self._parse("PEPSIDEK", (4, 79.966331, "MOD:00696", "phosphorylated residue"))[0] == "PEPS[UNIMOD:21]IDEK"
 
-    def test_psi_mod_accession(self):
-        from qpx.converters.mzidentml.psm_adapter import _build_peptidoform
+    def test_unknown_modification_keeps_mass(self):
+        peptidoform, mods = self._parse("PEPKIDEK", (4, 54.0106, "MS:1001460", "unknown modification"))
+        assert peptidoform == "PEPK[+54.0106]IDEK"
+        assert mods[0]["name"] == "+54.0106" and mods[0]["accession"] is None
 
-        mods = [
-            {
-                "name": "Phospho",
-                "accession": "MOD:00696",
-                "positions": [{"position": 3, "amino_acid": "S", "scores": None}],
-            }
-        ]
-        result = _build_peptidoform("PEPSIDEK", mods)
-        assert "[MOD:00696]" in result
+    def test_accession_contradicting_mass_keeps_mass(self):
+        assert self._parse("PEPKIDEK", (4, 54.0106, "UNIMOD:21", "Phospho"))[0] == "PEPK[+54.0106]IDEK"
 
 
 class TestModificationParsing:
@@ -460,7 +642,7 @@ class TestTrackScoresFromModifications:
                                 "position": 3,
                                 "scores": [
                                     {
-                                        "score_name": "phospho_sty_probability",
+                                        "score_name": "localization_probability",
                                         "score_value": 0.95,
                                         "higher_better": True,
                                     },
@@ -473,7 +655,7 @@ class TestTrackScoresFromModifications:
         ]
         adapter._track_scores(records)
         assert "andromeda_score" in adapter._discovered_scores
-        assert "phospho_sty_probability" in adapter._discovered_scores
+        assert "localization_probability" in adapter._discovered_scores
 
     def test_no_modifications_still_works(self):
         from qpx.converters.base import BaseConverter
@@ -597,8 +779,8 @@ class TestFragPipePgAdapterIsDecoy:
             adapter.convert(protein_path=tsv, output_path=str(output), experiment_to_runs={"exp1": ["run_01"]})
         table = pq.read_table(str(output))
         df = table.to_pandas()
-        normal_rows = df[df["anchor_protein"] == "sp|P12345|PROT_HUMAN"]
-        decoy_rows = df[df["anchor_protein"] == "rev_sp|P12345|PROT_HUMAN"]
+        normal_rows = df[df["anchor_protein"] == "P12345"]
+        decoy_rows = df[df["anchor_protein"] == "rev_P12345"]
         assert len(normal_rows) > 0
         assert len(decoy_rows) > 0
         assert all(not v for v in normal_rows["is_decoy"].tolist())
@@ -645,9 +827,9 @@ class TestMaxQuantMassErrorPpm:
         lines = [self._EVIDENCE_HEADER]
         for i, err in enumerate(mass_errors):
             lines.append(
-                f"PEPTIDEK\t_PEPTIDEK_\t2\trun1\t\t{100 + i}\t450.25\t30.0\t"
+                f"PEPTIDEK\t_PEPTIDEK_\t2\trun1\t\t{100 + i}\t464.734729\t30.0\t"
                 f"29.5\t30.5\t0.001\tsp|P12345|TEST\tsp|P12345|TEST\tGENE1\t"
-                f"1000000.0\t150.0\t50.0\t898.5\t{err}"
+                f"1000000.0\t150.0\t50.0\t927.454904\t{err}"
             )
         ev.write_text("\n".join(lines) + "\n")
         return str(ev)

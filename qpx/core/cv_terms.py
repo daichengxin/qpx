@@ -19,8 +19,6 @@ CV_NONCOVALENT_SII = "MS:1003331"  # noncovalently associated peptides SII
 CV_PEPTIDE_UNIQUE = "MS:1001363"  # peptide unique to one protein
 CV_PEPTIDE_SHARED = "MS:1001175"  # peptide shared in multiple proteins
 CV_PEPTIDE_PASSES_THRESHOLD = "MS:1002500"  # peptide passes threshold
-CV_PEPTIDOFORM_SEQUENCE = "MS:1000889"  # peptidoform sequence
-CV_DECOY_PEPTIDE = "MS:1002217"  # decoy peptide
 
 # ---------------------------------------------------------------------------
 # Score direction indicators
@@ -46,38 +44,56 @@ SCORE_PARENT_IDS = frozenset(
 # ---------------------------------------------------------------------------
 # Scores -- specific score accessions
 # ---------------------------------------------------------------------------
-CV_MASCOT_EXPECTATION = "MS:1001172"  # Mascot expectation value
-CV_PSM_QVALUE = "MS:1002354"  # PSM-level q-value
-CV_PSM_GLOBAL_FDR = "MS:1002350"  # PSM-level global FDR
-CV_PROTEIN_GLOBAL_FDR = "MS:1001214"  # protein-level global FDR
-CV_XL_PSM_GLOBAL_FDR = "MS:1003337"  # crosslinked PSM-level global FDR
-CV_XL_PAIR_GLOBAL_FDR = "MS:1003338"  # peptide-pair sequence-level global FDR
-CV_PEP = "MS:1001493"  # posterior error probability (PEP)
-CV_PEP_GLOBAL = "MS:1002352"  # PSM-level global FDR (global PEP)
+CV_PEP = "MS:1001493"  # percolator:PEP
 
 # ---------------------------------------------------------------------------
 # Site localization scores
 # ---------------------------------------------------------------------------
-CV_PHOSPHORS_SITE_PROB = "MS:1001969"  # phosphoRS: site probability
-CV_PTMRS_SITE_PROB = "MS:1002536"  # PTM-score (D-score / Ascore)
-CV_ASCORE = "MS:1001985"  # Ascore
-
-# Set of accessions that represent per-site localization scores.
-# When found on a SpectrumIdentificationItem these should be mapped
-# to the modification positions in the PSM record.
-SITE_LOCALIZATION_ACCESSIONS = frozenset(
+CV_MODIFICATION_INDEX = "MS:1002504"  # modification index
+# Parameters of a Modification or SearchModification that do not name the modification.
+MODIFICATION_NON_IDENTITY_ACCESSIONS = frozenset(
     {
-        CV_PHOSPHORS_SITE_PROB,
-        CV_PTMRS_SITE_PROB,
-        CV_ASCORE,
+        CV_MODIFICATION_INDEX,
+        "MS:1003347",  # UNIMOD derivative code
+        "MS:1003390",  # crosslinker cleavage characteristics
+        "MS:1003392",  # search modification id
+        "MS:1003393",  # search modification id ref
     }
 )
+# Identification based on several spectra, and its PEP: values start with the identification's id.
+MULTI_SPECTRA_ACCESSIONS = frozenset({"MS:1003332", "MS:1003336"})
+
+# Per-site probabilities, the ones among the terms below.
+SITE_PROBABILITY_ACCESSIONS = frozenset(
+    {
+        "MS:1001971",  # phosphoRS site probability
+        "MS:1001980",  # MaxQuant:Phospho (STY) Probabilities
+        "MS:1001982",  # MaxQuant:P-site localization probability
+        "MS:1003147",  # PTMProphet probability
+    }
+)
+
+# Per-site localization scores on a SpectrumIdentificationItem: the PSM-level
+# statistics whose value follows MS:1002505,
+# MOD_INDEX:SCORE:POSITION[|POSITION...]:PASS_THRESHOLD.
+SITE_LOCALIZATION_ACCESSIONS = SITE_PROBABILITY_ACCESSIONS | {
+    "MS:1001969",  # phosphoRS score
+    "MS:1001974",  # DeBunker:score
+    "MS:1001978",  # MSQuant:PTM-score
+    "MS:1001979",  # MaxQuant:PTM Score
+    "MS:1001983",  # MaxQuant:PTM Delta Score
+    "MS:1001985",  # Ascore
+    "MS:1001986",  # H-Score
+    "MS:1002507",  # modification rescoring:false localization rate
+    "MS:1002536",  # D-Score
+    "MS:1002537",  # MD-Score
+    "MS:1003291",  # Luciphor deltaScore
+}
 
 # ---------------------------------------------------------------------------
 # Spectrum metadata
 # ---------------------------------------------------------------------------
 CV_SCAN_START_TIME = "MS:1000016"  # scan start time
-CV_MISSED_CLEAVAGES = "MS:1003044"  # number of missed cleavages
 
 # ---------------------------------------------------------------------------
 # Derived sets (convenience groupings for converter logic)
@@ -90,14 +106,5 @@ SKIP_SCORE_ACCESSIONS = frozenset(
         CV_CROSSLINK_SII,
         CV_LOOPLINK_SII,
         CV_NONCOVALENT_SII,
-    }
-)
-
-LOWER_IS_BETTER_ACCESSIONS = frozenset(
-    {
-        CV_MASCOT_EXPECTATION,
-        CV_PSM_QVALUE,
-        CV_XL_PSM_GLOBAL_FDR,
-        CV_XL_PAIR_GLOBAL_FDR,
     }
 )

@@ -351,8 +351,8 @@ class TestIntensity:
         with Dataset(dataset_dir) as ds:
             rows = list(ds.intensity(level="protein"))
             assert len(rows) == 2
-            # Each row is a tuple: (sample_accession, feature_id, intensity)
-            assert len(rows[0]) == 3
+            # Each row is a tuple: (sample_accession, feature_id, intensity, quantification_unit)
+            assert ("SAMPLE_01", "P12345;P12346", 5000.0, "run_01|TMT126") in rows
 
     def test_intensity_missing_structure_raises(self, tmp_path):
         """Missing structures raise ValueError."""
@@ -368,62 +368,6 @@ class TestIntensity:
             with pytest.raises(ValueError, match="level must be"):
                 ds.intensity(level="invalid")
 
-    def test_legacy_channel_intensities_join_by_sample_accession(self, tmp_path):
-        """Legacy feature channel structs do not require a nonexistent
-        run.samples.channel. (The pg view is flattened since 1.1 and no longer
-        carries a channel-struct intensities list; legacy pg must be regenerated.)"""
-        import pyarrow.parquet as pq
-
-        legacy_intensity = pa.list_(
-            pa.struct(
-                [
-                    ("sample_accession", pa.string()),
-                    ("channel", pa.string()),
-                    ("intensity", pa.float32()),
-                ]
-            )
-        )
-        sample_channels = pa.list_(
-            pa.struct(
-                [
-                    ("sample_accession", pa.string()),
-                    ("label", pa.string()),
-                ]
-            )
-        )
-        intensity = [[{"sample_accession": "S1", "channel": "legacy", "intensity": 42.0}]]
-
-        pq.write_table(
-            pa.table(
-                {
-                    "sequence": ["PEPTIDE"],
-                    "run_file_name": ["run_01"],
-                    "is_decoy": [False],
-                    "intensities": pa.array(intensity, type=legacy_intensity),
-                }
-            ),
-            tmp_path / "legacy.feature.parquet",
-        )
-        pq.write_table(
-            pa.table(
-                {
-                    "run_file_name": ["run_01"],
-                    "samples": pa.array(
-                        [[{"sample_accession": "S1", "label": "LFQ"}]],
-                        type=sample_channels,
-                    ),
-                }
-            ),
-            tmp_path / "legacy.run.parquet",
-        )
-
-        with Dataset(tmp_path, file_prefix="legacy") as dataset:
-            peptide = dataset.intensity("peptide").to_df()
-
-        assert peptide[["sample_accession", "feature_id", "intensity"]].to_dict("records") == [
-            {"sample_accession": "S1", "feature_id": "PEPTIDE", "intensity": 42.0}
-        ]
-
 
 # ---------------------------------------------------------------------------
 # design_matrix tests
@@ -434,17 +378,17 @@ class TestDesignMatrix:
     """Tests for Dataset.design_matrix() — in-memory and out-of-core pivot."""
 
     def test_protein_matrix_shape(self, dataset_dir):
-        """Protein matrix: rows=samples, cols=proteins."""
+        """Protein matrix: rows=samples, cols=protein groups keyed by their membership."""
         with Dataset(dataset_dir) as ds:
             matrix = ds.design_matrix(level="protein")
-            # dataset_dir has 2 proteins (P12345, P67890) and 2 samples
+            # dataset_dir has 2 groups (led by P12345 and P67890) and 2 samples
             assert matrix.shape[0] == 2  # 2 samples
-            assert matrix.shape[1] == 2  # 2 proteins
-            assert "P12345" in matrix.columns
-            assert "P67890" in matrix.columns
+            assert matrix.shape[1] == 2  # 2 groups
+            assert "P12345;P12346" in matrix.columns
+            assert "P12346;P67890" in matrix.columns
 
     def test_peptide_matrix_shape(self, dataset_dir):
-        """Peptide matrix: rows=samples, cols=peptide sequences."""
+        """Peptide matrix: rows=samples, cols=peptidoforms."""
         with Dataset(dataset_dir) as ds:
             matrix = ds.design_matrix(level="peptide")
             # 3 features, 3 unique sequences, across 2 samples
@@ -455,10 +399,10 @@ class TestDesignMatrix:
         """Verify intensity values are placed correctly."""
         with Dataset(dataset_dir) as ds:
             matrix = ds.design_matrix(level="protein")
-            # P12345 in SAMPLE_01 has intensity 5000.0 (from pg)
-            assert matrix.loc["SAMPLE_01", "P12345"] == pytest.approx(5000.0)
-            # P67890 in SAMPLE_02 has intensity 3000.0 (from pg)
-            assert matrix.loc["SAMPLE_02", "P67890"] == pytest.approx(3000.0)
+            # The P12345 group in SAMPLE_01 has intensity 5000.0 (from pg)
+            assert matrix.loc["SAMPLE_01", "P12345;P12346"] == pytest.approx(5000.0)
+            # The P67890 group in SAMPLE_02 has intensity 3000.0 (from pg)
+            assert matrix.loc["SAMPLE_02", "P12346;P67890"] == pytest.approx(3000.0)
 
     def test_missing_structure_raises(self, tmp_path):
         """Requesting protein matrix without pg raises ValueError."""
@@ -468,26 +412,32 @@ class TestDesignMatrix:
             with pytest.raises(ValueError, match="requires"):
                 ds.design_matrix(level="protein")
 
-    def test_fillna_default_is_zero(self, dataset_dir):
-        """Missing values should be filled with 0 by default."""
+    def test_fillna_fills_missing_cells(self, dataset_dir):
+        """fillna replaces the cells of groups a sample did not measure."""
         with Dataset(dataset_dir) as ds:
             matrix = ds.design_matrix(level="protein", fillna=0.0)
-            # SAMPLE_01 has P12345 but not P67890 -> should be 0.0
-            assert matrix.loc["SAMPLE_01", "P67890"] == pytest.approx(0.0)
+            # SAMPLE_01 has the P12345 group but not the P67890 one -> 0.0
+            assert matrix.loc["SAMPLE_01", "P12346;P67890"] == pytest.approx(0.0)
 
-    def test_fillna_nan(self, dataset_dir):
-        """fillna=None should leave NaN in place."""
+    def test_missing_cells_stay_nan_by_default(self, dataset_dir):
+        """A quantity that was not measured is NaN, not zero."""
         import math
 
         with Dataset(dataset_dir) as ds:
-            matrix = ds.design_matrix(level="protein", fillna=None)
-            assert math.isnan(matrix.loc["SAMPLE_01", "P67890"])
+            matrix = ds.design_matrix(level="protein")
+            assert math.isnan(matrix.loc["SAMPLE_01", "P12346;P67890"])
 
     def test_invalid_level_raises(self, dataset_dir):
         """Invalid level parameter raises ValueError."""
         with Dataset(dataset_dir) as ds:
             with pytest.raises(ValueError, match="level must be"):
                 ds.design_matrix(level="invalid")
+
+    def test_unsupported_value_col_raises(self, dataset_dir):
+        """Only the primary intensity can be pivoted."""
+        with Dataset(dataset_dir) as ds:
+            with pytest.raises(ValueError, match="value_col must be 'intensity'"):
+                ds.design_matrix(value_col="abundance")
 
     def test_output_path_writes_parquet(self, dataset_dir, tmp_path):
         """output_path writes pivot directly to Parquet (out-of-core)."""
@@ -502,7 +452,7 @@ class TestDesignMatrix:
             table = pq.read_table(out)
             assert table.num_rows == 2  # 2 samples
             assert "sample_accession" in table.schema.names
-            assert "P12345" in table.schema.names
+            assert "P12345;P12346" in table.schema.names
 
     def test_output_path_peptide(self, dataset_dir, tmp_path):
         """output_path works for peptide level too."""
@@ -525,6 +475,15 @@ class TestDesignMatrix:
 
 class TestSaveStructure:
     """Tests for Dataset.save_structure()."""
+
+    def test_every_registered_structure_has_a_writer(self):
+        """A structure the Dataset reads must also be writable through save_structure."""
+        import qpx.writers as writers_mod
+
+        assert set(Dataset._WRITER_REGISTRY) == set(Dataset._STRUCTURE_REGISTRY)
+        for name, (writer_name, suffix) in Dataset._WRITER_REGISTRY.items():
+            assert hasattr(writers_mod, writer_name)
+            assert suffix == Dataset._STRUCTURE_REGISTRY[name][1]
 
     def test_save_feature_records(self, dataset_dir):
         """Save a list of dicts as feature parquet."""
@@ -604,7 +563,7 @@ class TestSaveAnndata:
 
             loaded = anndata.read_h5ad(path)
             assert loaded.shape == (2, 2)
-            assert loaded.uns["qpx_version"] == "1.1"
+            assert loaded.uns["qpx_version"] == "1.3"
             assert loaded.uns["writer_version"]
 
     def test_save_anndata_custom_name(self, dataset_dir):
@@ -661,11 +620,11 @@ class TestRefresh:
     def test_refresh_clears_view_caches(self, dataset_dir):
         """Cached views are invalidated after refresh."""
         with Dataset(dataset_dir) as ds:
-            _ = ds.run_summary
-            assert hasattr(ds, "_run_summary")
+            first = ds.run_summary
+            assert ds.run_summary is first
 
             ds.refresh()
-            assert not hasattr(ds, "_run_summary")
+            assert ds.run_summary is not first
 
     def test_refresh_updates_available_structures(self, dataset_dir):
         """available_structures list updates after refresh."""

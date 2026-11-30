@@ -15,10 +15,10 @@ Markers:
 
 from pathlib import Path
 
-import pyarrow.parquet as pq
 import pytest
 
 from qpx.dataset import Dataset
+from tests.conftest import read_view_table
 
 EXAMPLES_DIR = Path(__file__).parent.parent / "examples" / "maxquant" / "maxquant_simple"
 
@@ -63,18 +63,16 @@ def dataset(tmp_path_factory):
 def psm_table(dataset):
     """Raw PyArrow table for psm.parquet."""
     path = Path(dataset.path) / f"{_PREFIX}.psm.parquet"
-    if not path.exists():
-        pytest.skip("psm.parquet was not produced")
-    return pq.read_table(str(path))
+    assert path.exists(), "psm.parquet was not produced"
+    return read_view_table(path)
 
 
 @pytest.fixture(scope="module")
 def feature_table(dataset):
     """Raw PyArrow table for feature.parquet."""
     path = Path(dataset.path) / f"{_PREFIX}.feature.parquet"
-    if not path.exists():
-        pytest.skip("feature.parquet was not produced")
-    return pq.read_table(str(path))
+    assert path.exists(), "feature.parquet was not produced"
+    return read_view_table(path)
 
 
 # ---------------------------------------------------------------------------
@@ -149,7 +147,7 @@ class TestFeatureConversion:
             if row is None:
                 continue
             for entry in row:
-                assert entry["intensity"] >= 0
+                assert entry["intensity"] is None or entry["intensity"] >= 0
 
     def test_schema_validation(self, feature_table):
         from qpx.core.data import FeatureSchema

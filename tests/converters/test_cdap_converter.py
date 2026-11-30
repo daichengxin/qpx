@@ -15,6 +15,9 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 import pytest
+from sdrf_pipelines.converters.channel_map import CHANNEL_LABELS
+
+from qpx.converters.cdap import CdapConverter
 
 _FIXTURE_DIR = Path(__file__).resolve().parent.parent / "examples" / "cdap"
 _PSM_DIR = Path(os.environ.get("CDAP_TEST_DATA_DIR", str(_FIXTURE_DIR)))
@@ -50,24 +53,21 @@ def converted_output(tmp_path_factory):
 @pytest.fixture(scope="module")
 def psm_table(converted_output):
     path = converted_output / f"{_PREFIX}.psm.parquet"
-    if not path.exists():
-        pytest.skip("psm.parquet was not produced")
+    assert path.exists(), "psm.parquet was not produced"
     return pq.read_table(str(path))
 
 
 @pytest.fixture(scope="module")
 def feature_table(converted_output):
     path = converted_output / f"{_PREFIX}.feature.parquet"
-    if not path.exists():
-        pytest.skip("feature.parquet was not produced")
+    assert path.exists(), "feature.parquet was not produced"
     return pq.read_table(str(path))
 
 
 @pytest.fixture(scope="module")
 def pg_table(converted_output):
     path = converted_output / f"{_PREFIX}.pg.parquet"
-    if not path.exists():
-        pytest.skip("pg.parquet was not produced")
+    assert path.exists(), "pg.parquet was not produced"
     return pq.read_table(str(path))
 
 
@@ -139,7 +139,13 @@ class TestCdapFeatureConversion:
             if row_ints is None:
                 continue
             for entry in row_ints:
-                assert entry["intensity"] >= 0, f"Negative intensity: {entry}"
+                assert entry["intensity"] is None or entry["intensity"] > 0, f"Invalid intensity: {entry}"
+
+    def test_every_identified_row_lists_the_plex_channels(self, feature_table):
+        """A channel without signal is a null entry with its canonical label, not a missing one."""
+        rows = feature_table.column("intensities").to_pylist()
+        assert all([entry["label"] for entry in row] == list(CHANNEL_LABELS["tmt10plex"].values()) for row in rows)
+        assert any(entry["intensity"] is None for row in rows for entry in row)
 
     def test_intensities_have_tmt_labels(self, feature_table):
         """At least some features should have TMT10 labels."""
@@ -214,10 +220,15 @@ class TestCdapMetadata:
 
     def test_ontology_exists_and_nonempty(self, converted_output):
         path = converted_output / f"{_PREFIX}.ontology.parquet"
-        if not path.exists():
-            pytest.skip("ontology.parquet not written")
+        assert path.exists(), "ontology.parquet not written"
         table = pq.read_table(str(path))
         assert table.num_rows > 0
+
+    def test_rt_is_a_retention_time_not_a_scan_start_time(self, converted_output):
+        """CDAP gives a PSM the retention time at half of its precursor's elution."""
+        rows = pq.read_table(str(converted_output / f"{_PREFIX}.ontology.parquet")).to_pylist()
+        terms = {row["view"]: (row["source_column_name"], row["ontology_accession"]) for row in rows if row["field_name"] == "rt"}
+        assert terms == {view: ("RTAtPrecursorHalfElution", "MS:1000894") for view in ("psm", "feature")}
 
     def test_provenance_exists(self, converted_output):
         path = converted_output / f"{_PREFIX}.provenance.parquet"
@@ -456,12 +467,13 @@ def test_cdap_feature_representative_is_stable_on_full_tie(tmp_path):
     assert outputs[0]["additional_scores"] == outputs[1]["additional_scores"]
 
 
-def test_cdap_feature_chemmod_calc_mz_is_null_not_observed(tmp_path):
-    """An unparseable CHEMMOD must leave calculated_mz NULL, not fall back
-    to the observed precursor m/z (#250)."""
+def test_cdap_feature_unknown_mass_calc_mz_is_theoretical_not_observed(tmp_path):
+    """An unknown mass shift stays in the peptidoform as [+mass], and
+    calculated_mz is computed from it, never the observed precursor m/z (#250)."""
     from qpx.converters.cdap.feature_adapter import CdapFeatureAdapter
+    from qpx.converters.ptm import compute_precursor_mz
 
-    # +123.456 is not in the CDAP mass table -> CHEMMOD -> unparseable calc mass.
+    # +123.456 is not in the CDAP mass table -> kept as a mass shift.
     rows = [_base_row(PeptideSequence="PEP+123.456TIDEK", OriginalPrecursorMz="777.7", QueryPrecursorMz="777.7")]
     _write_psm(tmp_path / "psm", "chemmod.psm", rows)
 
@@ -472,7 +484,8 @@ def test_cdap_feature_chemmod_calc_mz_is_null_not_observed(tmp_path):
     table = pq.read_table(str(out))
     assert table.num_rows == 1
     calc = table.column("calculated_mz").to_pylist()[0]
-    assert calc is None
+    assert table.column("peptidoform").to_pylist()[0] == "PEP[+123.4560]TIDEK"
+    assert calc == pytest.approx(compute_precursor_mz("PEP[+123.4560]TIDEK", 2), abs=1e-3)
 
 
 def test_cdap_pg_distinct_groups_sharing_leader(tmp_path):
@@ -533,3 +546,123 @@ class TestCdapPeptidoform:
 
         result = cdap_to_proforma("PEPTIDEK")
         assert result == "PEPTIDEK"
+
+    @pytest.mark.parametrize(
+        ("peptide", "expected"),
+        [
+            # Every delta-mass token of the CPTAC survey, at the residue it modifies
+            ("+229.163PEPTIDEK+229.163", "[UNIMOD:737]-PEPTIDEK[UNIMOD:737]"),
+            ("+304.207PEPTIDEK+304.207", "[UNIMOD:2016]-PEPTIDEK[UNIMOD:2016]"),
+            ("+144.102PEPTIDEK+144.102", "[UNIMOD:214]-PEPTIDEK[UNIMOD:214]"),
+            ("PEPTC+57.021K", "PEPTC[UNIMOD:4]K"),
+            ("PEPS+79.966T+79.966Y+79.966K", "PEPS[UNIMOD:21]T[UNIMOD:21]Y[UNIMOD:21]K"),
+            ("PEPM+15.995K", "PEPM[UNIMOD:35]K"),
+            ("+42.011PEPTIDEK", "[UNIMOD:1]-PEPTIDEK"),
+            ("+42.010PEPTIDEK", "[UNIMOD:1]-PEPTIDEK"),
+            ("PEPK+114.043R", "PEPK[UNIMOD:121]R"),
+            ("PEPN+0.984Q+0.984K", "PEPN[UNIMOD:7]Q[UNIMOD:7]K"),
+            ("-17.027QPEPTIDEK", "[UNIMOD:28]-QPEPTIDEK"),
+            # Butyryl, not the equally heavy Crotonaldehyde (UNIMOD:253)
+            ("PEPK+70.042R", "PEPK[UNIMOD:1289]R"),
+            ("PEP+123.456TIDEK", "PEP[+123.4560]TIDEK"),
+        ],
+    )
+    def test_mass_tokens_resolve_to_unimod(self, peptide, expected):
+        """TMTpro is UNIMOD:2016; the hand-written table mapped it to iTRAQ8plex (UNIMOD:730)."""
+        from qpx.converters.cdap.peptidoform import cdap_to_proforma
+
+        assert cdap_to_proforma(peptide) == expected
+
+
+@pytest.mark.parametrize(
+    ("peptide", "label"),
+    [
+        ("+144.102PEPTIDEK+144.102", "iTRAQ4plex"),
+        ("+304.207PEPTIDEK+304.207", "TMTpro"),
+        ("+229.163PEPTIDEK+229.163", "TMT6plex"),
+    ],
+)
+@pytest.mark.parametrize("charge", [2, 3])
+def test_cdap_labelled_calculated_mz_matches_pyopenms(tmp_path, peptide, label, charge):
+    """``calculated_mz`` of labelled peptides equals the pyopenms ``AASequence`` m/z.
+
+    iTRAQ4plex peptides were 162.11 Da per label too light because the Unimod
+    table gave UNIMOD:214 the Glu->pyro-Glu mass (-18.0106 instead of +144.1021).
+    """
+    import pyopenms as oms
+
+    from qpx.converters.cdap.feature_adapter import CdapFeatureAdapter
+    from qpx.converters.cdap.psm_adapter import CdapPsmAdapter
+
+    expected = oms.AASequence.fromString(f"({label})PEPTIDEK({label})").getMZ(charge)
+    precursor = f"{expected:.4f}"
+    row = _base_row(
+        PeptideSequence=peptide,
+        QueryCharge=str(charge),
+        OriginalCharge=str(charge),
+        QueryPrecursorMz=precursor,
+        OriginalPrecursorMz=precursor,
+    )
+    _write_psm(tmp_path / "psm", "label.psm", [row])
+
+    for adapter_cls, name in [(CdapPsmAdapter, "psm"), (CdapFeatureAdapter, "feature")]:
+        out = tmp_path / f"label.{name}.parquet"
+        with adapter_cls() as adapter:
+            adapter.convert(psm_dir=str(tmp_path / "psm"), output_path=str(out))
+        assert pq.read_table(str(out)).column("calculated_mz").to_pylist() == [pytest.approx(expected, abs=1e-4)]
+
+
+class TestCdapPgUnits:
+    """pg rows are per plex or sample, not per fraction file."""
+
+    RUNS = ("01CPTAC_CompRef_UCEC_A_PNNL_20180621_B1S5_f01", "01CPTAC_CompRef_UCEC_A_PNNL_20180621_B1S5_f02")
+
+    @staticmethod
+    def _pg(tmp_path, **kwargs):
+        CdapConverter().convert(_FIXTURE_DIR, tmp_path, output_prefix="c", **kwargs)
+        return pq.read_table(tmp_path / "c.pg.parquet").to_pylist()
+
+    def test_fraction_suffix_groups_runs(self, tmp_path):
+        rows = self._pg(tmp_path)
+        assert {tuple(row["grouped_runs"]) for row in rows} == {self.RUNS}
+
+    def test_one_row_per_group_and_channel_without_null_labels(self, tmp_path):
+        rows = self._pg(tmp_path)
+        keys = [(tuple(str(member) for member in row["pg_accessions"]), row["label"]) for row in rows]
+        assert len(keys) == len(set(keys))
+        assert {row["label"] for row in rows} == set(CHANNEL_LABELS["tmt10plex"].values())
+        assert any(row["intensity"] is None for row in rows)
+
+    def test_explicit_units_take_precedence(self, tmp_path):
+        units = {run: [run] for run in self.RUNS}
+        assert {tuple(row["grouped_runs"]) for row in self._pg(tmp_path, run_units=units)} == {(run,) for run in self.RUNS}
+
+    def test_sdrf_defines_the_units(self, tmp_path):
+        sdrf = tmp_path / "study.sdrf.tsv"
+        columns = ("source name", "comment[data file]", "comment[label]", "comment[fraction identifier]")
+        columns += ("characteristics[biological replicate]", "comment[technical replicate]")
+        lines = ["\t".join(columns)]
+        lines += [f"s{i}\t{run}.raw\tTMT126\t1\t1\t1" for i, run in enumerate(self.RUNS)]
+        sdrf.write_text("\n".join(lines) + "\n")
+        assert {tuple(row["grouped_runs"]) for row in self._pg(tmp_path, sdrf_path=sdrf)} == {(run,) for run in self.RUNS}
+
+
+def test_runs_without_a_fraction_suffix_stay_separate():
+    from qpx.converters.cdap.pg_adapter import units_from_fraction_names
+
+    assert units_from_fraction_names(["a_f01", "a_F02", "b_f1", "c"]) == {
+        "a_F02": ["a_F02", "a_f01"],
+        "a_f01": ["a_F02", "a_f01"],
+        "b_f1": ["b_f1"],
+        "c": ["c"],
+    }
+
+
+def test_canonical_labels_follow_the_plex():
+    from qpx.converters.cdap.constants import CANONICAL_LABELS
+
+    assert CANONICAL_LABELS["TMT10-131"] == "TMT131"
+    assert CANONICAL_LABELS["TMT11-131N"] == "TMT131N"
+    assert CANONICAL_LABELS["TMT11-126C"] == "TMT126"
+    assert CANONICAL_LABELS["TMT18-135N"] == "TMT135N"
+    assert CANONICAL_LABELS["iTRAQ114"] == "ITRAQ114"

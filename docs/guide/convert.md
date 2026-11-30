@@ -100,21 +100,42 @@ def generate_example(command, default_text=""):
 
 The `convert` command group provides converters for multiple proteomics software outputs, enabling standardization of data formats for downstream analysis. All commands generate parquet-format output files following the QPX specification.
 
+**Shared metadata options.** The commands `diann`, `maxquant`, `fragpipe`, `mzidentml`, `openms-consensus`, `quantms-msstats`, `spectronaut` and `cdap` accept five options: `--software-name`, `--software-version`, `--software-config`, `--enrich-pride` and `--compute-integrity`. `--software-version` and `--software-config` require `--software-name`. `--enrich-pride` needs `--project-accession`. Without it, or when PRIDE cannot be reached, the command prints a warning and continues. `--compute-integrity` covers the Parquet and h5ad files, not the `.h5mu` file. The steps run in this order: conversion, `--fasta`, `--software-name`, `--enrich-pride`, MuData, `--compute-integrity`. The `--fasta` option and MuData exist only on `diann` and `openms-consensus`.
+
+**Modifications.** The converters write `peptidoform` in ProForma with Unimod accessions (`PEPTM[UNIMOD:35]K`). Modification names (`maxquant`, `spectronaut`) and delta masses (`fragpipe`, `cdap`) are resolved with the Unimod release that ships with pyopenms (`ModificationsDB`). A name is looked up among Unimod names and synonyms, with or without the vendor site suffix (`Phospho (STY)`, `Deamidation (NQ)`, `Pyro-glu from E`), plus a few vendor names Unimod lacks (`GlyGly`, `TMT10plex`, `TMT16plex`); a name Unimod does not know stays a name in the peptidoform, with square brackets replaced by parentheses, and is logged. A name for a terminus (`Acetyl (Protein N-term)`, `Amidated (Protein C-term)`) is placed on that terminus. A mass gets the closest Unimod entry within 0.01 Da that Unimod defines at that residue or terminus. Entries of equal mass at the same site resolve only to the modification search engines are configured with (iTRAQ4plex `UNIMOD:214`, not mTRAQ:13C(3)15N(1) `UNIMOD:889`; Butyryl `UNIMOD:1289`, not Crotonaldehyde `UNIMOD:253`). Any other tie (Isovaleryl, 2-methylbutyryl and Pentanoyl on K) and a mass without an entry at that site, such as TMT6plex on Y, are kept as the signed mass (`[+999.1234]`). OpenMS' own `ModificationsDB` entries (record ids from 99900) are not used. `calculated_mz` uses the same Unimod masses.
+
 ## Available Commands
 
-- [openms](#openms) - Enrich native OpenMS `-out_qpx` output into a full QPX dataset
-- [openms-consensus](#openms-consensus) - Convert an OpenMS consensusXML (+ SDRF) to QPX (interim; pg intensity = unnormalized unique-peptide sum)
+- [openms-consensus](#openms-consensus) - Convert an OpenMS consensusXML (+ SDRF) to QPX (interim; pg intensity = OpenMS abundance or unnormalized unique-peptide sum)
 - [diann](#diann) - Convert DIA-NN report to QPX format
+- [diann-xic](#diann-xic) - Merge DIA-NN XIC exports into one QPX xic view
 - [spectronaut](#spectronaut) - Convert Spectronaut report to QPX format
 - [maxquant](#maxquant) - Convert MaxQuant output to QPX format
 - [fragpipe](#fragpipe) - Convert FragPipe output to QPX format
+- [proteome-discoverer](#proteome-discoverer) - Convert Proteome Discoverer text exports to QPX format
 - [mzidentml](#mzidentml) - Convert mzIdentML file to PSM format
 - [cdap](#cdap) - Convert CPTAC CDAP `.psm` files to QPX format
-- [mz](#mz) - Convert an mzML spectra directory to QPX `mz.parquet` (full spectra)
+- [mz](#mz) - Convert an mzML spectra directory to a QPX `<prefix>.mz.parquet` (full spectra)
 - [sdrf](#sdrf) - Convert SDRF to sample and run parquet files
 - [quantms-msstats](#quantms-msstats) - Convert QuantMS `*_msstats_in.csv` plus SDRF to QPX
 
 ---
+
+## Memory {#memory}
+
+`--max-memory` limits DuckDB's buffer pool. Above that limit DuckDB spills to `--temp-dir`, so a *lower* limit usually gives a lower peak, while the Python side of the converter comes on top in every case.
+
+| Converter | Options | What sets the peak | If it runs out of memory |
+| --- | --- | --- | --- |
+| `diann` | `--max-memory` | DuckDB, plus Python columns of about one million report rows at a time. A 10× Parquet report peaked at 3.8 GB by default or with `8GB`, and at 2.4 GB with `2GB` | Lower `--max-memory` and put `--temp-dir` on a large disk. Convert a Parquet report rather than a TSV one |
+| `spectronaut`, `cdap`, `quantms-msstats` | `--max-memory` | DuckDB plus one batch of Python rows | Lower `--max-memory` and put `--temp-dir` on a large disk |
+| `proteome-discoverer` | `--max-memory` | DuckDB holds the PSM export twice, once per view; `Proteins.txt` is read whole in pandas | Lower `--max-memory`, then use a machine with more RAM |
+| `fragpipe` | `--max-memory` | DuckDB, batches in pandas and the protein table | Lower `--max-memory`, then use a machine with more RAM |
+| `maxquant` | `--max-memory`, with no real effect | Python batches of 100,000 rows and the deduplicated tables | Use a machine with more RAM; a larger `--max-memory` does not help |
+| `mzidentml` | None | The parsed document and the spectra index | Use a machine with more RAM |
+| `openms-consensus` | `--streaming` | The in-memory reader peaks near 7× the file size. The streaming reader is the default above 1 GB | Force `--streaming` |
+
+Writing the output as Hive partitions does not lower the conversion's peak: partition afterwards ([Hive partitioning](../spec/serialization.md#hive-partitioning)).
 
 ## diann
 
@@ -146,9 +167,9 @@ from qpx.cli.convert import convert_diann_cmd
 print(generate_example(convert_diann_cmd, "Convert a DIA-NN report with default settings:"))
 ```
 
-#### Advanced Example with Partitioning {#diann-example-partitioning}
+#### Advanced Example {#diann-example-advanced}
 
-Convert with file partitioning based on run_file_name:
+Convert with a q-value cutoff, mzML info and resource limits:
 
 ```bash
 qpxc convert diann \
@@ -157,15 +178,15 @@ qpxc convert diann \
     --mzml-info-folder tests/examples/diann/full/mzml \
     --sdrf-file tests/examples/diann/full/PXD036609.sdrf.tsv \
     --output-folder ./output \
-    --partitions run_file_name \
     --max-memory 8GB \
     --max-cpus 4 \
     --verbose
 ```
 
-#### Protein Groups from PG Matrix {#diann-example-pg}
+#### Protein Groups with the PG Matrix {#diann-example-pg}
 
-Convert DIA-NN protein groups using the pg_matrix file:
+The pg view comes from the report. The pg_matrix file is optional: it fills the
+MaxLFQ quantity of a label-free group the report has none for.
 
 ```bash
 qpxc convert diann \
@@ -178,19 +199,36 @@ qpxc convert diann \
     --verbose
 ```
 
+#### XIC Traces from DIA-NN `--xic` Export {#diann-example-xic}
+
+Merge the per-run `*.xic.parquet` files written by DIA-NN's `--xic` option into the dataset's single `xic` view with [diann-xic](#diann-xic), after the report conversion and into the same folder:
+
+```bash
+qpxc convert diann \
+    --report-path tests/examples/diann/full/diann_report.tsv.gz \
+    --sdrf-file tests/examples/diann/full/PXD036609.sdrf.tsv \
+    --output-folder ./output
+qpxc convert diann-xic \
+    --xic-folder ./diann_xic \
+    --output-folder ./output
+```
+
 ### Output Files {#diann-output}
 
 Output files generated:
 
-- **Feature**: `{output-prefix}-{uuid}.feature.parquet` (always produced)
-- **Protein Group**: `{output-prefix}-{uuid}.pg.parquet` (produced when `--pg-matrix-path` is provided)
+- **Feature**: `{output-prefix}.feature.parquet` (always produced)
+- **Protein Group**: `{output-prefix}.pg.parquet` (produced with `--pg-matrix-path`)
+- **Peptide-protein map**: `{output-prefix}.pepmap.parquet` (every protein in `Protein.Ids` for each converted peptidoform)
+- **Mass spectra**: `{output-prefix}.mz.parquet` (produced when `--mzml-info-folder` contains `*_ms2_info.parquet`; feature-matched MS2 spectra only)
+- **XIC**: `{output-prefix}.xic.parquet`, written by [diann-xic](#diann-xic)
 - **MuData**: `{output-prefix}.h5mu` (written by default; `--no-mudata` skips it)
 
 ### Common Issues {#diann-issues}
 
 **Issue**: Out of memory errors with large files
 
-- **Solution**: Increase `--max-memory` parameter (e.g., `8GB`, `16GB`)
+- **Solution**: Lower `--max-memory`, do not raise it: see [Memory](#memory). A Parquet report is read in place; a TSV report is first converted once to a temporary Parquet file in the temp directory (`--temp-dir`).
 
 **Issue**: Slow processing
 
@@ -203,10 +241,59 @@ Output files generated:
 ### Best Practices {#diann-best-practices}
 
 - Use Q-value threshold of 0.05 or lower for high-confidence results
-- Enable partitioning for large datasets to improve memory usage
+- See [Memory](#memory) for large reports, and [Hive partitioning](../spec/serialization.md#hive-partitioning) for partitioning the output afterwards
 - Use verbose mode during initial testing to diagnose issues
 - Ensure SDRF file correctly matches sample names in DIA-NN report
-- For protein groups, ensure both report and pg_matrix files are from the same DIA-NN run
+- When passing a pg_matrix, ensure it comes from the same DIA-NN run as the report
+
+---
+
+## diann-xic
+
+Merge DIA-NN per-run XIC exports into one dataset-level QPX `xic.parquet`.
+
+### Description {#diann-xic-description}
+
+```python exec="1" html="1" session="doc_utils"
+from qpx.cli.convert import convert_diann_xic_cmd
+
+print(generate_description(convert_diann_xic_cmd))
+```
+
+### Parameters {#diann-xic-parameters}
+
+```python exec="1" html="1" session="doc_utils"
+from qpx.cli.convert import convert_diann_xic_cmd
+
+print(generate_params_table(convert_diann_xic_cmd))
+```
+
+### Usage Example {#diann-xic-example}
+
+```bash
+qpxc convert diann-xic \
+    --xic-folder ./diann_xic \
+    --output-folder ./output \
+    --output-prefix PXD014414 \
+    --xic-selection targets \
+    --xic-window apex \
+    --xic-extraction-window-seconds 10 \
+    --xic-qvalue-threshold 0.01
+```
+
+`--xic-folder` must contain the `*.xic.parquet` files written by DIA-NN's
+`--xic` option. All runs are merged into `PXD014414.xic.parquet`; `run_file_name`
+distinguishes them. The file footer records `xic_selection`, `xic_window`,
+`xic_extraction_window_seconds`, `xic_qvalue_threshold`, `xic_smoothed`,
+`xic_zero_points`, `xic_rt_unit` and `transition_format`. Written into the
+folder of a `qpxc convert diann` conversion with the same prefix (`diann` when
+neither command is given `--output-prefix`), the view joins that dataset: its
+ontology rows and a provenance step are added and a recorded integrity is
+refreshed.
+
+### Output Files {#diann-xic-output}
+
+- **XIC**: `{output-prefix}.xic.parquet`
 
 ---
 
@@ -263,6 +350,26 @@ qpxc convert spectronaut \
     --verbose
 ```
 
+### Report Layouts {#spectronaut-layouts}
+
+Both Spectronaut layouts are read: the long report and the pivot report, whose
+columns are one per run and quantity (`[1] run.raw.EG.Channel1Quantity`). A
+pivot report is melted to one row per precursor and run, and a run where all of
+a precursor's quantities are `Filtered` has no feature row. Pivot reports
+usually carry no scores, so `--qvalue-threshold` warns and applies no filter
+when `EG.Qvalue` is absent.
+
+`EG.Channel<N>Quantity` columns become one `intensities` entry per label.
+Spectronaut does not name its channels: they are assumed lightest first, and
+take the SDRF's SILAC labels in that order, or `SILAC light`, `medium` and
+`heavy` without an SDRF. If channel 1 of your workflow is not the lightest
+label, the labels are wrong. Check them against the workflow's labeling setup.
+
+A report converts to the views it has columns for, and warns about the others.
+A report with channels writes no `pg` view, because `PG.Quantity` is not per
+channel. A protein-level report, without precursor columns, writes no `feature`
+view.
+
 ### Output Files {#spectronaut-output}
 
 Output files generated:
@@ -276,16 +383,16 @@ Output files generated:
 
 The converter auto-detects column names from the Spectronaut report, supporting both standard and custom column naming. Key mapped columns include:
 
-| Spectronaut Column       | QPX Field                  | Notes                              |
-| ------------------------ | -------------------------- | ---------------------------------- |
-| `R.FileName`             | `run_file_name`            | File extensions auto-stripped      |
-| `PEP.StrippedSequence`   | `sequence`                 | Bare amino acid sequence           |
-| `EG.ModifiedSequence`    | `peptidoform`              | Converted to ProForma notation     |
-| `FG.Charge`              | `charge`                   | Precursor charge state             |
-| `FG.Quantity`            | `intensities[0].intensity` | Raw precursor intensity            |
-| `EG.Qvalue`              | `additional_scores`        | Mapped to PSI-MS CV terms          |
-| `PG.ProteinGroups`       | `pg_accessions`            | Semicolon-delimited protein groups |
-| `PG.Quantity`            | PG `intensities`           | Protein group quantity             |
+| Spectronaut Column | QPX Field | Notes |
+| --- | --- | --- |
+| `R.FileName` | `run_file_name` | File extensions auto-stripped |
+| `PEP.StrippedSequence` | `sequence` | Bare amino acid sequence |
+| `EG.ModifiedSequence` | `peptidoform` | Converted to ProForma notation |
+| `FG.Charge` | `charge` | Precursor charge state |
+| `FG.Quantity` | `intensities[0].intensity` | Raw precursor intensity |
+| `EG.Qvalue` | `precursor_qvalue` | Run-level precursor q-value, filtered by `--qvalue-threshold` |
+| `PG.ProteinGroups` | `pg_accessions` | Semicolon-delimited protein groups |
+| `PG.Quantity` | PG `intensities` | Protein group quantity |
 
 ### Common Issues {#spectronaut-issues}
 
@@ -295,7 +402,7 @@ The converter auto-detects column names from the Spectronaut report, supporting 
 
 **Issue**: Out of memory with large reports
 
-- **Solution**: Increase `--max-memory` (e.g., `16GB`) and `--max-cpus`
+- **Solution**: Lower `--max-memory` so DuckDB spills to disk, as [Memory](#memory) describes
 
 **Issue**: Missing modifications in output
 
@@ -306,7 +413,6 @@ The converter auto-detects column names from the Spectronaut report, supporting 
 - Export all required columns from Spectronaut (at minimum: `R.FileName`, `PEP.StrippedSequence`, `EG.ModifiedSequence`, `FG.Charge`, `FG.Quantity`, `PG.ProteinGroups`)
 - Provide SDRF file for complete sample and run metadata
 - Use Q-value threshold of 0.01 or 0.05 for high-confidence results
-- For large datasets (>10M rows), increase `--max-memory` and `--max-cpus`
 
 ---
 
@@ -346,8 +452,8 @@ print(generate_example(convert_maxquant_cmd, "Convert MaxQuant data with default
 qpxc convert maxquant \
     --msms-file tests/examples/maxquant/maxquant_simple/msms.txt \
     --output-folder ./output \
-    --structures psm \
-    --spectral-data \
+    --view psm \
+    --include-spectra \
     --output-prefix maxquant_psm
 ```
 
@@ -359,8 +465,7 @@ qpxc convert maxquant \
     --protein-groups-file tests/examples/maxquant/maxquant_full/proteinGroups.txt \
     --sdrf-file tests/examples/maxquant/maxquant_full/PXD001819.sdrf.tsv \
     --output-folder ./output \
-    --structures feature \
-    --batch-size 500000 \
+    --view feature \
     --verbose
 ```
 
@@ -373,37 +478,59 @@ qpxc convert maxquant \
     --protein-groups-file tests/examples/maxquant/maxquant_full/proteinGroups.txt \
     --sdrf-file tests/examples/maxquant/maxquant_full/PXD001819.sdrf.tsv \
     --output-folder ./output \
-    --structures psm,feature,pg \
-    --batch-size 500000 \
+    --view psm --view feature --view pg \
     --verbose
+```
+
+### Modification sites {#maxquant-sites}
+
+`--sites-file` converts a `<modification>Sites.txt` table into the [site view](../spec/site.md#quantified-sites). Repeat it for several modifications. Each experiment's runs come from `--evidence-file` or the SDRF.
+
+```bash
+qpxc convert maxquant \
+    --evidence-file evidence.txt \
+    --protein-groups-file proteinGroups.txt \
+    --sites-file "Phospho (STY)Sites.txt" \
+    --output-folder ./qpx_output
 ```
 
 ### Output Files {#maxquant-output}
 
-Depending on `--structures` parameter:
+Depending on `--view`:
 
-- **PSM**: `{output-prefix}-{uuid}.psm.parquet`
-- **Feature**: `{output-prefix}-{uuid}.feature.parquet`
-- **Protein Group**: `{output-prefix}-{uuid}.pg.parquet`
+- **PSM**: `{output-prefix}.psm.parquet`
+- **Feature**: `{output-prefix}.feature.parquet`
+- **Protein Group**: `{output-prefix}.pg.parquet`
+- **Peptide-protein map**: `{output-prefix}.pepmap.parquet`, from `Proteins` of `evidence.txt`
+- **Protein**: `{output-prefix}.protein.parquet`, from `proteinGroups.txt`
+- **Site**: `{output-prefix}.site.parquet`, with `--sites-file`
 
 ### Common Issues {#maxquant-issues}
 
-**Issue**: Memory errors with compressed evidence files
+**Issue**: Memory errors with large evidence files
 
-- **Solution**: Reduce `--batch-size` or increase available RAM
+- **Solution**: Use a machine with more RAM: `--max-memory` does not change MaxQuant's peak ([Memory](#memory))
 
 **Issue**: Missing Q-value information
 
 - **Solution**: Provide `--protein-groups-file` for accurate Q-value mapping
 
+**Issue**: `The SDRF TMT labels [...] match no TMT plex`
+
+- **Solution**: Each `Reporter intensity N` column is read as the channel at that position of the TMT or iTRAQ plex (TMT6 to TMTpro 18, iTRAQ 4 and 8; partial plexes too) that holds all SDRF `comment[label]` values, so labels from different plexes cannot be mapped. When MaxQuant was set up with only the SDRF's channels, so that the table has one reporter column per label and no plex has that many channels (TMT128N to TMT131C of TMT11 in eight columns), the columns are those channels in plex order. Every conversion given `--sdrf-file`, a PSM-only one too, resolves the plex first and stops before writing any file.
+
+**Issue**: `proteinGroups.txt has no per-experiment intensity columns`
+
+- **Solution**: MaxQuant set up without experiment names writes only the total columns (`Intensity`, `Reporter intensity N`), the quantities of one experiment of all its raw files. Give `--evidence-file`: its raw files are the `grouped_runs` of the protein groups
+
 ### Best Practices {#maxquant-best-practices}
 
-- Use `--structures` to control which output files are generated
-- Always provide `--protein-groups-file` when available for better data quality
+- Use `--view` to choose which views are written
+- Always provide `--protein-groups-file` when available: features then take the protein group their `Protein group IDs` name, the membership the pg view carries
 - Ensure SDRF sample names match MaxQuant experiment names
+- Provide `--sdrf-file` with the PSM and feature conversions: MaxQuant leaves fixed modifications out of `Modified sequence`, so the SDRF's `MT=fixed` modifications, else those of the `parameters.txt` or `summary.txt` next to the input, are added to the peptidoforms to match `calculated_mz`. TMT, iTRAQ and SILAC labels among the SDRF's are skipped: the isobaric label comes from the SDRF channel labels, a SILAC label from `Labeling state`. A warning is logged for each fixed modification that cannot be placed, and when no source declares one
 - Use compressed files (.gz) to save disk space
-- Adjust `--batch-size` based on available memory
-- Use `--spectral-data` flag if downstream analysis requires spectral information
+- Use `--include-spectra` flag if downstream analysis requires spectral information
 
 ---
 
@@ -441,17 +568,63 @@ print(generate_example(convert_fragpipe_cmd, "Convert FragPipe PSM data with def
 
 ```bash
 qpxc convert fragpipe \
-    --msms-file /path/to/psm.tsv \
+    --psm-file /path/to/psm.tsv \
     --output-folder ./output \
-    --batch-size 500000 \
     --output-prefix fragpipe_psm
 ```
 
+#### TMT and iTRAQ {#fragpipe-example-tmt}
+
+`combined_ion.tsv` and `combined_protein.tsv` hold MS1 intensities only, so convert each plex from its own reports. Its `annotation.txt` names the channel columns, and its `psm.tsv` the raw runs:
+
+```bash
+qpxc convert fragpipe \
+    --psm-file plex1/psm.tsv \
+    --ion-file plex1/ion.tsv \
+    --pg-file plex1/protein.tsv \
+    --annotation-file plex1/annotation.txt \
+    --tmt-report tmt-report/abundance_protein_MD.tsv \
+    --sdrf-file study.sdrf.tsv \
+    --output-folder ./output \
+    --output-prefix plex1
+```
+
+The labels come from the channel of each annotation line (`127N` is `TMT127N`), and they must match the SDRF `comment[label]` values for `qpxc validate` and `design_matrix()` to resolve the samples.
+
 ### Output Files {#fragpipe-output}
 
-- **Output**: `{output-prefix}-{uuid}.psm.parquet`
+- **Output**: `{output-prefix}.psm.parquet`
 - **Format**: Parquet file containing PSM data
 - **Schema**: Conforms to QPX PSM specification
+
+---
+
+## proteome-discoverer
+
+Convert the text exports of a Proteome Discoverer consensus result to QPX format. Export `PSMs`, `Proteins` and `Input Files` from the result; the `.pdResult` file itself is not read.
+
+When `Delta Score` and `DeltaScore` both hold a value in a row, the converter writes their common value once or stops if they differ. It applies the same rule to `SVM Score` and `Percolator SVMScore`. A conflict reports both column names and values.
+
+### Parameters {#proteome-discoverer-parameters}
+
+```python exec="1" session="doc_utils" html="1"
+from qpx.cli.convert import convert_proteome_discoverer_cmd
+
+print(generate_params_table(convert_proteome_discoverer_cmd))
+```
+
+### Usage Examples {#proteome-discoverer-examples}
+
+```bash
+qpxc convert proteome-discoverer \
+    --psm-file study_PSMs.txt \
+    --proteins-file study_Proteins.txt \
+    --input-files study_InputFiles.txt \
+    --sdrf-file study.sdrf.tsv \
+    --output-folder ./output
+```
+
+What each view takes from the exports is in [Converter coverage](../spec/converter-coverage.md#proteome-discoverer).
 
 ---
 
@@ -485,38 +658,25 @@ from qpx.cli.convert import convert_mzidentml_cmd
 print(generate_example(convert_mzidentml_cmd, "Convert an mzIdentML file with default settings:"))
 ```
 
-#### With Spectral Data from Single mzML {#mzidentml-example-spectral}
+#### With Spectral Data from an MGF {#mzidentml-example-spectral}
 
 ```bash
 qpxc convert mzidentml \
-    --mzid-file /path/to/results.mzid \
-    --mzml-file /path/to/spectra.mzML \
+    --mzid-path /path/to/results.mzid \
+    --mgf-path /path/to/spectra.mgf \
+    --include-spectra \
     --output-folder ./output \
-    --spectral-data \
     --output-prefix psm_with_spectra
 ```
 
-#### With Spectral Data from Multiple mzML Files {#mzidentml-example-multi-mzml}
-
-When your mzIdentML references multiple mzML files, use the `--mzml-folder` option:
-
-```bash
-qpxc convert mzidentml \
-    --mzid-file /path/to/results.mzid.gz \
-    --mzml-folder /path/to/mzml_files/ \
-    --output-folder ./output \
-    --spectral-data \
-    --output-prefix psm_multi_mzml
-```
-
-The converter automatically matches PSMs to mzML files based on the `run_file_name` field in the mzIdentML. File matching is case-insensitive and supports both `.mzML` and `.mzML.gz` extensions.
+`--mgf-path` alone fills scan numbers and m/z; `--include-spectra` also attaches the whole spectrum of each PSM as `mz_array` and `intensity_array`.
 
 ### Supported Native ID Formats {#mzidentml-native-id}
 
 The converter supports multiple native ID formats for scan number extraction:
 
 | Format | Vendor/Source | Example |
-|--------|---------------|---------|
+| --- | --- | --- |
 | `scan=XXX` | Thermo | `controllerType=0 controllerNumber=1 scan=12345` |
 | `cycle=XXX` | Waters/Agilent | `sample=1 period=1 cycle=1055 experiment=4` |
 | `index=XXX` | Generic | `index=500` |
@@ -524,7 +684,7 @@ The converter supports multiple native ID formats for scan number extraction:
 
 ### Output Files {#mzidentml-output}
 
-- **Output**: `{output-prefix}-{uuid}.psm.parquet`
+- **Output**: `{output-prefix}.psm.parquet`
 - **Format**: Parquet file containing PSM-level data
 - **Schema**: Conforms to QPX PSM specification
 
@@ -533,25 +693,20 @@ The converter supports multiple native ID formats for scan number extraction:
 - **Compressed files**: Supports both `.mzid` and `.mzid.gz` formats
 - **Modifications**: Full support for UNIMOD and custom modifications
 - **Scores**: Extracts all CV-term scores with `higher_better` flag annotation
-- **Decoy detection**: Automatic detection via `isDecoy` attribute
+- **Decoy detection**: Automatic detection via `isDecoy` attribute; a file that marks no decoy falls back to the accession prefixes `DECOY`, `decoy_` and `rev_` (Kojak). A decoy that shares its target's accession (xiFDR) gets `DECOY_` before it in every view
+- **Repeated identifications**: an identification that a spectrum result lists twice (xiFDR) is one PSM, the first
 - **Multi-file support**: Handles mzIdentML referencing multiple spectra files
 
 ### Best Practices {#mzidentml-best-practices}
 
-- Use `--mzml-folder` when mzIdentML references multiple mzML files
-- Ensure mzML file names match those referenced in mzIdentML (case-insensitive)
 - Use compressed `.mzid.gz` files to save disk space
-- Enable `--spectral-data` only when spectral arrays are needed for downstream analysis
+- Enable `--include-spectra` only when spectral arrays are needed for downstream analysis
 
 ### Common Issues {#mzidentml-issues}
 
-**Issue**: No spectra attached from mzML folder
+**Issue**: No spectra attached from the MGF
 
-- **Solution**: Verify mzML file names match `run_file_name` in mzIdentML
-
-**Issue**: zlib errors when reading mzML.gz files
-
-- **Solution**: Decompress mzML.gz files or re-download if corrupted
+- **Solution**: Pass `--include-spectra` with `--mgf-path`, and check that the MGF's `index=` values match the spectrum references of the mzIdentML
 
 **Issue**: Scan numbers not extracted correctly
 
@@ -596,16 +751,16 @@ qpxc convert cdap \
     --psm-dir /data/CPTAC/PDC000440 \
     --output-folder ./qpx_output/PDC000440 \
     --project-accession PDC000440 \
-    --structures psm,feature
+    --view psm --view feature
 ```
 
 ### Output Files {#cdap-output}
 
-Depending on `--structures`:
+Depending on `--view`:
 
 - **PSM**: `{output-prefix}.psm.parquet`
-- **Feature**: `{output-prefix}.feature.parquet`
-- **Protein Group**: `{output-prefix}.pg.parquet`
+- **Feature**: `{output-prefix}.feature.parquet`, one row per peptidoform, charge and fraction run, with one `intensities` entry per channel (null where CDAP reports no signal)
+- **Protein Group**: `{output-prefix}.pg.parquet`, one row per group, channel and quantification unit. `grouped_runs` is the plex: from `--sdrf-file`, else the runs that differ only in a `_fNN` suffix. `pdc2qpx` takes it from PDC metadata
 - **Ontology**: `{output-prefix}.ontology.parquet`
 - **Provenance**: `{output-prefix}.provenance.parquet`
 - **Dataset**: `{output-prefix}.dataset.parquet`
@@ -613,15 +768,14 @@ Depending on `--structures`:
 ### Best Practices {#cdap-best-practices}
 
 - Point `--psm-dir` to one CPTAC study directory containing `*.psm` files
-- Use `--structures` to skip views that are not needed
-- Increase `--max-memory` and `--max-cpus` for full-scale CPTAC studies
-- Use `--batch-size` to tune processing throughput for large study directories
+- Use `--view` to write only the views you need
+- See [Memory](#memory) for full-scale CPTAC studies
 
 ---
 
 ## mz
 
-Convert a directory of mzML spectra to a QPX `mz.parquet` (full spectra).
+Convert a directory of mzML spectra to a QPX `<prefix>.mz.parquet` (full spectra).
 
 ### Description {#mz-description}
 
@@ -667,6 +821,8 @@ A single `mz.parquet` with one row per spectrum:
 - `precursors` — precursor m/z, charge, isolation window (MS2+)
 - `mz`, `intensity` — full peak arrays
 
+Written as `<prefix>.mz.parquet` beside the `<prefix>.ontology.parquet` of a dataset, the command adds the rows of the mz view to that ontology view and, when the dataset view holds an integrity record, records the integrity of the dataset again. A standalone mz file gets no ontology view, and a file beside an ontology view that is not named `<prefix>.mz.parquet` stays outside that dataset, with a warning.
+
 ### Best Practices {#mz-best-practices}
 
 - Reads `.mzML` and `.mzML.gz` directly (no manual decompression needed)
@@ -679,6 +835,8 @@ A single `mz.parquet` with one row per spectrum:
 ## sdrf
 
 Convert SDRF metadata files to QPX sample and run parquet format.
+
+`run.acquisition_start` keeps the first valid `comment[acquisition date]` per run. The optional `--mzml-dir` reads mzML `run/@startTimeStamp` headers for runs without an SDRF date. SDRF takes precedence; text, fractional seconds and timezone suffixes are preserved without parsing, timezone conversion or added time components. This mzML source is currently available only with `qpxc convert sdrf --mzml-dir`.
 
 ### Description {#sdrf-description}
 
@@ -708,8 +866,8 @@ print(generate_example(convert_sdrf_cmd, "Convert SDRF metadata with default set
 
 ### Output Files {#sdrf-output}
 
-- **Sample**: `{output-prefix}-{uuid}.sample.parquet`
-- **Run**: `{output-prefix}-{uuid}.run.parquet`
+- **Sample**: `{output-prefix}.sample.parquet`
+- **Run**: `{output-prefix}.run.parquet`
 - **Format**: Parquet files containing sample and run metadata
 - **Schema**: Conforms to QPX sample and run specifications
 
@@ -762,44 +920,7 @@ qpxc convert quantms-msstats \
 - Resolves `Run` and `Reference` through SDRF aliases and rejects missing, ambiguous, or conflicting mappings.
 - Collapses TMT/iTRAQ channel rows into one Feature while retaining RT and scan location when present.
 - Rejects conflicting intensity values for the same Feature and channel instead of selecting or summing them.
-
----
-
-## openms
-
-Enrich native OpenMS `-out_qpx` Parquet output into a full QPX dataset.
-
-### Description {#openms-description}
-
-```python exec="1" html="1" session="doc_utils"
-from qpx.cli.convert import convert_openms_cmd
-
-print(generate_description(convert_openms_cmd))
-```
-
-### Parameters {#openms-parameters}
-
-```python exec="1" html="1" session="doc_utils"
-from qpx.cli.convert import convert_openms_cmd
-
-print(generate_params_table(convert_openms_cmd))
-```
-
-### Usage Examples {#openms-examples}
-
-```python exec="1" html="1" session="doc_utils"
-from qpx.cli.convert import convert_openms_cmd
-
-print(generate_example(convert_openms_cmd))
-```
-
-### Output Files {#openms-output}
-
-- Upgrades and validates the OpenMS `psm`, `feature`, and `pg` Parquet files found in `--qpx-dir`, normalizing run references while preserving supplied IDs.
-- Recovers PSM runs from exact spectrum evidence when the companion `--consensusxml` contains peptide identifications. Missing or ambiguous spectrum matches stop conversion before existing core outputs are replaced.
-- Preserves records with duplicate IDs and reports warnings without deduplicating rows or inventing replacement IDs. `qpxc validate` reports these duplicates as errors.
-- Generates `run`, `sample`, `ontology`, `provenance`, and `dataset` views.
-- Generates a MuData file when the converted quantification views are sufficient for export.
+- Ignores MSstats `IsotopeLabelType`. A labelled table needs a `Channel` column holding the SDRF labels: `H` in MSstats means a reference standard, not a heavy channel of the experiment, so it cannot be aliased to a label.
 
 ---
 
@@ -865,29 +986,45 @@ identification of the exported peptide with a spectrum reference. Transferred
 features without their own identification, unresolved source runs and conflicting
 peptide assignments keep this field null.
 
-!!! warning "Protein intensity is an interim, unnormalized rollup"
-    The consensusXML has no protein-level abundance — that quantity lived only in
-    the mzTab (`protein_abundance_assay`, from ProteinQuantifier). Until OpenMS
-    `-out_qpx` provides the authoritative number, each `(protein group,
-    grouped_runs, label)` row's `intensity` is a stopgap we compute ourselves: the
-    **unnormalized sum of the group's unique peptides** for that channel (the
-    quantms `unique_peptides` policy, no normalization). Every quantified row
-    carries a `quantification_method` cv_param (`unnormalized_unique_peptide_sum`)
-    so it is never mistaken for the real quant, and rows stay `intensity`-null
-    where a group has no unique-peptide signal. Use `--pg-top 3` to mirror the
-    quantms ProteomicsLFQ/IsobaricWorkflow default (top-3 peptides) instead of
-    summing all.
+!!! warning "Protein intensity is OpenMS' abundance or an unnormalized rollup"
+    ProteomicsLFQ, IsobaricWorkflow and MS1LabeledWorkflow record their protein
+    abundance in the consensusXML header (`fraction_group_level_abundance`), and
+    `intensity` is that value (`quantification_method` = `openms_protein_abundance`);
+    a zero is "not quantified" and becomes null. Files without one (quantms runs
+    ProteinQuantifier separately) get a stopgap instead: the **unnormalized sum of
+    the group's unique peptides** for that channel (the quantms `unique_peptides`
+    policy, no normalization), marked `unnormalized_unique_peptide_sum`. Where
+    OpenMS' abundance is present, the sum stays in `additional_intensities` under
+    that name. The sum does not reproduce OpenMS' aggregation, which depends on its
+    own settings.
+
+!!! note "Quantification units"
+    `grouped_runs` comes from the SDRF, else from the `fraction_group` of the map
+    list. Without either, each run is its own unit, with a warning: fractions of one
+    sample then stay separate, which an SDRF fixes.
+
+!!! note "MS1 labels (SILAC, dimethyl, mTRAQ)"
+    One feature row per multiplet per run, one `intensities` entry per channel. A
+    two-plex calls its non-light channel `SILAC heavy` and a three-plex is
+    light/medium/heavy, as the native OpenMS writer does; labels that cannot be
+    resolved stop the conversion. The feature peptidoform is the lightest partner's:
+    unlabelled for SILAC, with the lightest label for dimethyl and mTRAQ, restored
+    from `MS1Label:labeled_sequence` and that channel's `channel_description`.
+    `observed_mz` and `rt` are the lightest measured partner's; when that is not the
+    run's lightest channel, `mass_error_ppm` is null. A PSM is the partner the
+    spectrum was matched with (`MS1Label:labeled_sequence`), with `psm.label`, and
+    the label state is kept in `cv_params`. Ratios go to the numerator label as
+    `ratio_h_l` and `ratio_h_l_normalized` (feature: `MS1Label:evidence_ratio`; pg:
+    `fraction_group_level_ratio`), relative to the run's or fraction group's lowest
+    channel.
 
 ### Parameters {#openms-consensus-parameters}
 
-| Option | Required | Description |
-| ------ | -------- | ----------- |
-| `--consensusxml` | yes | OpenMS `.consensusXML` file, or a comma-separated list of files to write into one dataset. |
-| `--sdrf-file` | no | SDRF metadata (run/sample views + `grouped_runs` fraction grouping). |
-| `--output-folder` | yes | Output directory for the QPX views. |
-| `--output-prefix` | no | Prefix for output file names (default `openms`). |
-| `--structures` | no | Comma-separated views (default `feature,psm,pg,run,sample`; `run`/`sample` require `--sdrf-file`). |
-| `--pg-top` | no | Peptides used for the interim pg intensity: `0` (default) sums all unique peptides; `3` mirrors the quantms ProteomicsLFQ/IsobaricWorkflow default. |
+```python exec="1" html="1" session="doc_utils"
+from qpx.cli.convert import convert_openms_consensus_cmd
+
+print(generate_params_table(convert_openms_consensus_cmd))
+```
 
 ### Usage Examples {#openms-consensus-examples}
 
@@ -905,16 +1042,31 @@ Several consensusXML files into one dataset:
 qpxc convert openms-consensus \
   --consensusxml PBMC007_1_resolved.consensusXML,PBMC009_1_resolved.consensusXML \
   --sdrf-file PXD011628.sdrf.tsv \
-  --structures feature,psm,run,sample \
+  --view feature --view psm --view run --view sample \
   --output-folder ./qpx_output \
   --output-prefix PXD011628
+```
+
+Record the workflow, its parameters and PRIDE metadata:
+
+```bash
+qpxc convert openms-consensus \
+  --consensusxml results.consensusXML \
+  --sdrf-file experiment.sdrf.tsv \
+  --output-folder ./qpx_output \
+  --output-prefix PXD001819 \
+  --project-accession PXD001819 \
+  --software-name nf-core/mhcquant \
+  --software-version 3.1.0 \
+  --software-config params.json \
+  --enrich-pride
 ```
 
 ### Output Files {#openms-consensus-output}
 
 - `<prefix>.feature.parquet` — one row per `(peptidoform, charge, run, rt)` with per-run/channel intensities.
 - `<prefix>.psm.parquet` — one row per spectrum match (scan, PEP, q-value, decoy).
-- `<prefix>.pg.parquet` — protein groups (`pg_accessions`, `grouped_runs`, peptide/feature counts, `global_qvalue`, decoy, genes); one row per channel with a populated `label` and an interim `intensity` = unnormalized sum of the group's unique peptides (stamped with a `quantification_method` cv_param; null where a group has no unique-peptide signal). See `--pg-top`.
+- `<prefix>.pg.parquet` — protein groups (`pg_accessions`, `grouped_runs`, peptide/feature counts, `global_qvalue`, decoy, genes); one row per channel with a populated `label` and an `intensity` = unnormalized sum of the group's unique peptides (stamped with a `quantification_method` cv_param; null where a group has no unique-peptide signal).
 - `<prefix>.run.parquet`, `<prefix>.sample.parquet` — from the SDRF (when provided).
 - `<prefix>.h5mu` — the dataset's MuData view, written by default; disable with `--no-mudata`. Best-effort: a view that cannot be built is reported and the conversion still succeeds, because the Parquet views are the dataset's source of truth.
 

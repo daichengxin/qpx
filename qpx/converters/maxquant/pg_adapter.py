@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import re
+from pathlib import Path
 from typing import Optional
 
 import duckdb
@@ -23,7 +24,8 @@ from qpx.converters.base import resolve_columns
 from qpx.converters.channel_labels import experiment_runs_from_sdrf
 from qpx.converters.mappings import get_field_mappings
 from qpx.converters.maxquant.base_adapter import MaxQuantBaseAdapter
-from qpx.converters.maxquant.constants import TMT_LABEL_TO_MQ_COL
+from qpx.converters.maxquant.silac import multiplet_labels, ratio_entries, ratio_letters
+from qpx.converters.maxquant.sites import convert_sites_file
 from qpx.converters.utils import mq_flag_to_bool, safe_float
 from qpx.core.files import run_file_stem
 from qpx.writers.pg import PgWriter
@@ -32,6 +34,35 @@ logger = logging.getLogger(__name__)
 
 # Derive field map from central mappings
 _PG_MAP = get_field_mappings("maxquant", "pg")
+_REPORTER_EXPERIMENT = re.compile(r"Reporter intensity (\d+)(?: (.+))?")
+
+
+def _column(name: str, experiment: str) -> str:
+    """The column of one experiment: ``Peptides exp1``, or ``Peptides`` for MaxQuant's one unnamed experiment."""
+    return " ".join(filter(None, (name, experiment)))
+
+
+def _intensity_experiment(column: str) -> str:
+    """The experiment of an ``Intensity <experiment>`` column, ``""`` for ``Intensity``."""
+    return column.removeprefix("Intensity").removeprefix(" ")
+
+
+def _intensity_columns(columns: list[str], unnamed: bool) -> list[str]:
+    """``Intensity <experiment>``, or the total ``Intensity`` of MaxQuant's one unnamed experiment."""
+    if unnamed:
+        return [c for c in columns if c == "Intensity"]
+    return [c for c in columns if c.startswith("Intensity ")]
+
+
+def _reporter_columns(columns: list[str], unnamed: bool) -> list[str]:
+    """``Reporter intensity N <experiment>``, or the unsuffixed ones of MaxQuant's one unnamed experiment."""
+    return [c for c in columns if (m := _REPORTER_EXPERIMENT.fullmatch(c)) and (m.group(2) is None) == unnamed]
+
+
+def _positive(value) -> Optional[float]:
+    """A positive quantity, or ``None`` for MaxQuant's blank or 0 (no value)."""
+    number = safe_float(value)
+    return number if number is not None and number > 0 else None
 
 
 class MaxQuantPgAdapter(MaxQuantBaseAdapter):
@@ -53,8 +84,8 @@ class MaxQuantPgAdapter(MaxQuantBaseAdapter):
         self._sdrf_experiment_to_runs: dict[str, list[str]] | None = None
         # Dropped-TMT-channel warnings already emitted (once per experiment).
         self._warned_tmt_channels: set = set()
-        # Upper-cased SDRF sample keys ("<run>-<label>" for TMT/iTRAQ).
-        self._sample_keys: set[str] = set()
+        # Canonical labels the SDRF assigns a sample, per run file stem.
+        self._run_labels: dict[str, set[str]] = {}
 
     def convert(
         self,
@@ -78,7 +109,10 @@ class MaxQuantPgAdapter(MaxQuantBaseAdapter):
                 absent, the SDRF (``sdrf_path``) is used as a fallback to map each
                 Experiment (matched to a ``source name``) to its raw files. If
                 neither evidence.txt nor the SDRF resolves an Experiment, conversion
-                raises rather than emitting a dangling experiment token.
+                raises rather than emitting a dangling experiment token. An
+                evidence.txt without an ``Experiment`` column comes from MaxQuant set
+                up without experiment names: its raw files are one experiment, whose
+                proteinGroups.txt columns have no suffix (``Intensity``).
             chunksize: Rows per batch.
             creator: Creator tag in Parquet metadata.
         """
@@ -99,33 +133,22 @@ class MaxQuantPgAdapter(MaxQuantBaseAdapter):
         }
         self._resolved = resolve_columns(_PG_MAP, actual_cols)
 
-        # Step 3: Load SDRF mapping
-        sample_map, experiment_type, tmt_channels = self._load_sdrf(sdrf_path)
-        self._sample_keys = {key.upper() for key in sample_map}
+        # Step 3: Load SDRF mapping and the SILAC labels
+        self._run_labels, experiment_type, channels = self._load_sdrf(sdrf_path, actual_cols)
+        self._multiplet = multiplet_labels(ratio_letters(actual_cols), self._run_labels, experiment_type)
 
-        # Step 4: Detect intensity columns in the data
-        intensity_cols = self._detect_intensity_columns(experiment_type)
+        # Step 4: Detect intensity columns in the data, and require every
+        # Experiment to resolve to raw files (evidence.txt first, then SDRF).
+        intensity_cols = self._detect_intensity_columns(bool(channels))
         self._validate_experiment_run_mappings(intensity_cols)
-
-        # Step 4b: Require every detected Experiment to resolve to raw files
-        # (evidence.txt first, then SDRF) — fail early with the full list rather
-        # than letting the per-row guard silently drop unmapped protein groups.
-        missing = sorted(exp for exp in self._detect_experiments(intensity_cols) if self._lookup_runs(exp) is None)
-        if missing:
-            raise ValueError(
-                "Cannot build grouped_runs for MaxQuant Experiment(s) "
-                + ", ".join(repr(m) for m in missing)
-                + ": no Experiment->runs mapping. Provide evidence.txt (evidence_path) "
-                "or an SDRF (sdrf_path) whose 'source name' matches the Experiment(s)."
-            )
 
         # Step 5: Stream and transform
         self.logger.info("Transforming MaxQuant protein groups ...")
 
-        with PgWriter(output_path, creator=creator, compression=self._compression) as writer:
+        with PgWriter(output_path, creator=creator, struct_tables="maxquant") as writer:
             for batch in self._query_batched("SELECT * FROM protein_groups", chunksize):
                 df = batch.to_pandas()
-                records = self._transform_batch(df, intensity_cols, tmt_channels)
+                records = self._transform_batch(df, intensity_cols, channels)
                 if records:
                     self._track_scores(records)
                     writer.write_batch(records)
@@ -143,8 +166,18 @@ class MaxQuantPgAdapter(MaxQuantBaseAdapter):
             " delim='\\t', header=true, auto_detect=true, null_padding=true)",
             [path],
         )
-        count = self._conn.execute("SELECT COUNT(*) FROM protein_groups").fetchone()[0]
+        count = self._conn.execute("SELECT COUNT(*) FROM protein_groups").fetchall()[0][0]
         self.logger.info("Loaded %s MaxQuant protein groups", f"{count:,}")
+
+    def write_sites(self, sites_files, evidence_file, sdrf_file, writer) -> None:
+        """Write ``Sites.txt`` tables, which name experiments, with each experiment's runs from the evidence or SDRF."""
+        sdrf = str(sdrf_file) if sdrf_file else None
+        experiment_runs = self._build_experiment_to_runs(str(evidence_file) if evidence_file else None)
+        experiment_runs = experiment_runs or experiment_runs_from_sdrf(sdrf)
+        if not experiment_runs:
+            raise ValueError("Sites.txt names experiments, not runs: convert it with --evidence-file or --sdrf-file")
+        for path in sites_files:
+            convert_sites_file(Path(path), experiment_runs, lambda columns: self._load_sdrf(sdrf, columns), writer)
 
     def _build_experiment_to_runs(self, evidence_path: Optional[str]) -> dict[str, list[str]]:
         """Map each MaxQuant *Experiment* to its member *Raw file* names.
@@ -156,21 +189,39 @@ class MaxQuantPgAdapter(MaxQuantBaseAdapter):
         file name, so ``grouped_runs`` must expand each Experiment to its raw
         files to survive the sample join.
 
+        Without an ``Experiment`` column, MaxQuant was set up without experiment
+        names and all raw files are one experiment, keyed ``""``.
+
         Returns an empty dict when *evidence_path* is ``None`` or lacks the
         required columns, in which case callers try the SDRF mapping.
         """
         if not evidence_path:
             return {}
         try:
-            rows = self._conn.execute(
-                """
-                SELECT DISTINCT "Experiment" AS experiment, "Raw file" AS raw_file
-                FROM read_csv_auto($1, delim='\t', header=true, auto_detect=true,
-                                   null_padding=true)
-                WHERE "Experiment" IS NOT NULL AND "Raw file" IS NOT NULL
-                """,
+            columns = self._conn.execute(
+                "SELECT * FROM read_csv_auto($1, delim='\t', header=true, auto_detect=true, null_padding=true) LIMIT 0",
                 [evidence_path],
-            ).fetchall()
+            ).description
+            if "Experiment" in {column[0] for column in columns}:
+                rows = self._conn.execute(
+                    """
+                    SELECT DISTINCT "Experiment" AS experiment, "Raw file" AS raw_file
+                    FROM read_csv_auto($1, delim='\t', header=true, auto_detect=true,
+                                       null_padding=true)
+                    WHERE "Experiment" IS NOT NULL AND "Raw file" IS NOT NULL
+                    """,
+                    [evidence_path],
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT DISTINCT '' AS experiment, "Raw file" AS raw_file
+                    FROM read_csv_auto($1, delim='\t', header=true, auto_detect=true,
+                                       null_padding=true)
+                    WHERE "Raw file" IS NOT NULL
+                    """,
+                    [evidence_path],
+                ).fetchall()
         except duckdb.Error:
             self.logger.warning(
                 "Could not read Experiment/Raw file from evidence.txt; trying the SDRF mapping",
@@ -209,7 +260,7 @@ class MaxQuantPgAdapter(MaxQuantBaseAdapter):
     def _has_sample(self, experiment: str, label: str) -> bool:
         """Whether the SDRF assigns ``label`` a sample in any run of ``experiment``."""
         runs = self._lookup_runs(experiment) or []
-        return any(f"{run_file_stem(run)}-{label}".upper() in self._sample_keys for run in runs)
+        return any(label in self._run_labels.get(run_file_stem(run), ()) for run in runs)
 
     def _runs_for(self, experiment: str) -> list[str]:
         """Expand an Experiment token to its member run files.
@@ -229,58 +280,75 @@ class MaxQuantPgAdapter(MaxQuantBaseAdapter):
     def _detect_experiments(self, intensity_cols: dict[str, list[str]]) -> set[str]:
         """The Experiment tokens embedded in the detected intensity columns.
 
-        TMT/iTRAQ: ``Reporter intensity N <exp>``; LFQ: ``Intensity <exp>``. This
-        is the set every emitted pg row will need a ``grouped_runs`` mapping for.
+        TMT/iTRAQ: ``Reporter intensity N <exp>``; SILAC: ``Intensity H <exp>``;
+        LFQ: ``Intensity <exp>``. This is the set every emitted pg row will need a
+        ``grouped_runs`` mapping for.
         """
+        if intensity_cols.get("multiplet"):
+            return set(intensity_cols["multiplet"])
         reporter_cols = intensity_cols.get("reporter", [])
         if reporter_cols:
-            experiments = set()
-            for col in reporter_cols:
-                m = re.match(r"Reporter intensity \d+ (.+)", col)
-                if m:
-                    experiments.add(m.group(1))
-            return experiments
-        return {col.removeprefix("Intensity ") for col in intensity_cols.get("intensity", [])}
+            return {_REPORTER_EXPERIMENT.fullmatch(col).group(2) or "" for col in reporter_cols}
+        return {_intensity_experiment(col) for col in intensity_cols.get("intensity", [])}
 
-    def _detect_intensity_columns(self, experiment_type: str) -> dict[str, list[str]]:
+    def _detect_intensity_columns(self, isobaric: bool) -> dict[str, list[str]]:
         """Detect sample-specific intensity columns in proteinGroups.txt."""
         cols = self._conn.execute(
             "SELECT column_name FROM information_schema.columns WHERE table_name='protein_groups'"
         ).fetchall()
         col_names = [c[0] for c in cols]
 
+        # MaxQuant set up without experiment names writes the totals of its one
+        # experiment ("Intensity", "Reporter intensity N"); otherwise those are the
+        # sums over the experiments' columns.
+        unnamed = "" in self._experiment_to_runs
         # Find Intensity <sample> columns (LFQ-style)
-        intensity_cols = [c for c in col_names if c.startswith("Intensity ") and c != "Intensity"]
+        intensity_cols = _intensity_columns(col_names, unnamed)
+        # SILAC experiments take precedence over "Intensity <experiment>", the sum over their labels.
+        multiplet = [""] if unnamed and self._multiplet else self._multiplet_experiments(intensity_cols)
         lfq_cols = [c for c in col_names if c.startswith("LFQ intensity ")]
         ibaq_cols = [c for c in col_names if c.startswith("iBAQ ") and c != "iBAQ"]
 
         # TMT/iTRAQ: "Reporter intensity N <experiment>" columns
-        exp_type_clean = re.sub(r"\d+", "", experiment_type).upper()
-        reporter_cols: list[str] = []
-        if exp_type_clean in ("TMT", "ITRAQ"):
-            reporter_cols = [c for c in col_names if re.match(r"Reporter intensity \d+ .+", c) and "corrected" not in c.lower()]
+        reporter_cols = _reporter_columns(col_names, unnamed)
+        if reporter_cols and not isobaric:
+            logger.warning(
+                "proteinGroups.txt has reporter intensity columns but no SDRF declares the channels; "
+                "protein groups carry the MS1 intensity only"
+            )
+            reporter_cols = []
 
         return {
             "intensity": intensity_cols,
             "lfq": lfq_cols,
             "ibaq": ibaq_cols,
             "reporter": reporter_cols,
+            "multiplet": multiplet,
         }
 
+    def _multiplet_experiments(self, intensity_cols: list[str]) -> list[str]:
+        """The experiments of the SILAC ``Intensity <letter> <experiment>`` columns; empty without SILAC."""
+        if not self._multiplet:
+            return []
+        pattern = re.compile(rf"Intensity [{''.join(self._multiplet)}] (.+)")
+        return sorted({match.group(1) for column in intensity_cols if (match := pattern.fullmatch(column))})
+
     def _validate_experiment_run_mappings(self, intensity_cols: dict[str, list[str]]) -> None:
-        """Fail before writing when an intensity experiment cannot resolve to runs."""
-        experiments = {column.removeprefix("Intensity ") for column in intensity_cols.get("intensity", [])}
-        for column in intensity_cols.get("reporter", []):
-            match = re.match(r"Reporter intensity \d+ (.+)", column)
-            if match:
-                experiments.add(match.group(1))
+        """Fail before writing, listing every intensity experiment that cannot resolve to runs."""
+        experiments = self._detect_experiments(intensity_cols)
         if not experiments:
             raise ValueError(
-                "proteinGroups.txt has no per-experiment intensity columns; "
-                "the total Intensity cannot be assigned to grouped_runs"
+                "proteinGroups.txt has no per-experiment intensity columns; the total Intensity of MaxQuant "
+                "set up without experiment names needs evidence.txt, whose raw files are its grouped_runs"
             )
-        for experiment in sorted(experiments):
-            self._runs_for(experiment)
+        missing = sorted(exp for exp in experiments if self._lookup_runs(exp) is None)
+        if missing:
+            raise ValueError(
+                "Cannot build grouped_runs for MaxQuant Experiment(s) "
+                + ", ".join(repr(m) for m in missing)
+                + ": no Experiment->runs mapping. Provide evidence.txt (evidence_path) "
+                "or an SDRF (sdrf_path) whose 'source name' matches the Experiment(s)."
+            )
 
     # ------------------------------------------------------------------
     # Transform
@@ -290,11 +358,11 @@ class MaxQuantPgAdapter(MaxQuantBaseAdapter):
         self,
         df: pd.DataFrame,
         intensity_cols: dict[str, list[str]],
-        tmt_channels: list[str] | None = None,
+        channels: list[tuple[str, int]] | None = None,
     ) -> list[dict]:
         records: list[dict] = []
         for row in df.to_dict("records"):
-            recs = self._transform_row(row, intensity_cols, tmt_channels or [])
+            recs = self._transform_row(row, intensity_cols, channels or [])
             records.extend(recs)
         return records
 
@@ -334,27 +402,64 @@ class MaxQuantPgAdapter(MaxQuantBaseAdapter):
         self,
         row,
         intensity_cols: dict[str, list[str]],
-        tmt_channels: list[str] | None = None,
+        channels: list[tuple[str, int]] | None = None,
     ) -> list[dict]:
         """Transform a single proteinGroups.txt row.
 
         MaxQuant PG rows contain intensities for ALL runs in one row, so
         we expand them into one QPX PG record per run.
         """
-        records: list[dict] = []
-        r = self._resolved  # shorthand for resolved column mappings
+        common_fields = self._pg_common_fields(row)
 
-        # Protein group identity
-        pg_acc_cell = row.get(r.get("pg_accessions", "Protein IDs"))
-        pg_acc_raw = str(pg_acc_cell) if pd.notna(pg_acc_cell) and pg_acc_cell is not None else ""
-        pg_accessions = [self._norm_uniprot_id(a.strip()) for a in pg_acc_raw.split(";") if a.strip()] if pg_acc_raw else []
+        # Build shared record skeleton. ``grouped_runs`` is the experiment
+        # expanded to its member run files, so the intensity reported for this
+        # experiment attributes to every raw file it aggregates (MaxQuant already
+        # summed across fractions per experiment, so the tool-reported value is
+        # kept as-is). Counts and coverage are the experiment's own columns.
+        def _make_rec(exp: str, intensities: list, additional_intensities: list) -> dict:
+            return {
+                **common_fields,
+                **self._experiment_fields(row, exp),
+                "grouped_runs": self._runs_for(exp),
+                "intensities": intensities,
+                "additional_intensities": additional_intensities or None,
+            }
 
-        pg_names_raw = row.get(r.get("pg_names", "Protein names"))
-        pg_names = str(pg_names_raw).split(";") if pd.notna(pg_names_raw) and pg_names_raw else None
-        # Fallback: use bare accessions as names (already normalised by _norm_uniprot_id)
-        if not pg_names and pg_accessions:
-            pg_names = list(pg_accessions)
+        # ── TMT/iTRAQ: one record per experiment, channels as intensities list ──
+        reporter_cols = intensity_cols.get("reporter", [])
+        if reporter_cols:
+            return self._tmt_records(row, reporter_cols, channels, _make_rec)
+        if intensity_cols.get("multiplet"):
+            return self._multiplet_records(row, intensity_cols["multiplet"], _make_rec)
+        return self._lfq_records(row, intensity_cols, _make_rec)
 
+    @staticmethod
+    def _count(row: dict, column: str) -> Optional[int]:
+        value = safe_float(row.get(column))
+        return int(value) if value is not None else None
+
+    def _experiment_fields(self, row: dict, exp: str) -> dict:
+        """Peptide counts, coverage and identification type of one Experiment.
+
+        MaxQuant does not report feature (peptide-charge) counts, so ``feature_counts`` stays null.
+        """
+        identification = row.get(_column("Identification type", exp))
+        cv_params = (
+            [{"cv_name": "identification_type", "cv_value": str(identification)}] if isinstance(identification, str) else []
+        )
+        if mq_flag_to_bool(row.get("Only identified by site", "")):
+            cv_params.append({"cv_name": "only_identified_by_site", "cv_value": "true"})
+        unique, total = self._count(row, _column("Unique peptides", exp)), self._count(row, _column("Peptides", exp))
+        return {
+            "peptide_counts": None if unique is None or total is None else {"unique_sequences": unique, "total_sequences": total},
+            "feature_counts": None,
+            "sequence_coverage": safe_float(row.get(_column("Sequence coverage", exp) + " [%]")),
+            "cv_params": cv_params or None,
+        }
+
+    def _pg_gene_names(self, row: dict) -> list[str] | None:
+        """Resolve gene symbols from columns or FASTA headers."""
+        r = self._resolved
         gg_raw = row.get(r.get("gg_accessions", "Gene names"))
         gg_accessions = str(gg_raw).split(";") if pd.notna(gg_raw) and gg_raw else None
         # Fallback: try Fasta headers for gene names
@@ -363,28 +468,42 @@ class MaxQuantPgAdapter(MaxQuantBaseAdapter):
             fasta_raw = row.get(fasta_col)
             if pd.notna(fasta_raw) and fasta_raw:
                 gg_accessions = self._extract_gene_names(str(fasta_raw))
+        return gg_accessions
 
+    def _pg_anchor(self, row: dict, pg_accessions: list[str]) -> str:
+        """Resolve the representative protein for a group."""
         # Anchor protein (first in Majority protein IDs, or first PG accession)
-        majority_raw = row.get(r.get("anchor_protein", "Majority protein IDs"))
-        if pd.notna(majority_raw) and majority_raw:
-            anchor_protein = self._norm_uniprot_id(str(majority_raw).split(";", maxsplit=1)[0])
-        elif pg_accessions:
-            anchor_protein = pg_accessions[0]
-        else:
-            anchor_protein = ""
+        return self._group_anchor(row.get(self._resolved.get("anchor_protein", "Majority protein IDs")), pg_accessions)
+
+    def _pg_identity_fields(self, row: dict) -> tuple:
+        """Resolve protein membership, names, genes, and representative."""
+        r = self._resolved
+        # Protein group identity
+        pg_accessions = self._protein_list(row.get(r.get("pg_accessions", "Protein IDs")))
+
+        pg_names_raw = row.get(r.get("pg_names", "Protein names"))
+        pg_names = str(pg_names_raw).split(";") if pd.notna(pg_names_raw) and pg_names_raw else None
+        # Fallback: use bare accessions as names (already normalised by _norm_uniprot_id)
+        if not pg_names and pg_accessions:
+            pg_names = list(pg_accessions)
+
+        gg_accessions = self._pg_gene_names(row)
+
+        anchor_protein = self._pg_anchor(row, pg_accessions)
+        return pg_accessions, pg_names, gg_accessions, anchor_protein
+
+    def _pg_common_fields(self, row: dict) -> dict:
+        """Build protein-group fields shared across experiments and channels."""
+        r = self._resolved
+        pg_accessions, pg_names, gg_accessions, anchor_protein = self._pg_identity_fields(row)
 
         # Quality metrics
         global_qvalue = safe_float(row.get(r.get("global_qvalue", "Q-value")))
         is_decoy = mq_flag_to_bool(row.get(r.get("is_decoy", "Reverse"), ""))
         contaminant_val = mq_flag_to_bool(row.get(r.get("contaminant", "Potential contaminant"), ""))
 
-        # Sequence coverage and molecular weight
-        seq_coverage = safe_float(row.get(r.get("sequence_coverage", "Sequence coverage [%]")))
         mol_weight = safe_float(row.get(r.get("molecular_weight", "Mol. weight [kDa]")))
 
-        # Peptide counts
-        peptide_count_total = int(row.get(r.get("peptide_count_total", "Peptides"), 0) or 0)
-        peptide_count_unique = int(row.get(r.get("peptide_count_unique", "Unique peptides"), 0) or 0)
         # Additional scores
         andromeda = safe_float(row.get(r.get("andromeda_score", "Score")))
         additional_scores = []
@@ -397,118 +516,135 @@ class MaxQuantPgAdapter(MaxQuantBaseAdapter):
                 }
             )
 
-        # Peptides per protein
-        peptides = [{"protein_name": acc, "peptide_count": peptide_count_total} for acc in pg_accessions]
+        return {
+            "pg_accessions": pg_accessions,
+            "pg_names": pg_names,
+            "gg_accessions": gg_accessions,
+            "gg_names": gg_accessions,
+            "gg_qvalue": None,
+            "anchor_protein": anchor_protein,
+            "global_qvalue": global_qvalue,
+            "pg_qvalue": global_qvalue,
+            "is_decoy": is_decoy,
+            "contaminant": contaminant_val,
+            "peptides": self._peptides_per_protein(row, pg_accessions),
+            "molecular_weight": mol_weight,
+            "additional_scores": additional_scores or None,
+        }
 
-        # Build shared record skeleton (fields independent of run/channel).
-        # ``grouped_runs`` is the experiment expanded to its member run files, so
-        # the intensity reported for this experiment attributes to every raw file
-        # it aggregates (MaxQuant already summed across fractions per experiment,
-        # so the tool-reported value is kept as-is).
-        def _make_rec(grouped_runs: list, intensities: list, additional_intensities: list) -> dict:
-            return {
-                "pg_accessions": pg_accessions,
-                "pg_names": pg_names,
-                "gg_accessions": gg_accessions,
-                "gg_names": gg_accessions,
-                "gg_qvalue": None,
-                "anchor_protein": anchor_protein,
-                "grouped_runs": grouped_runs,
-                "global_qvalue": global_qvalue,
-                "pg_qvalue": global_qvalue,
-                "intensities": intensities,
-                "additional_intensities": additional_intensities or None,
-                "is_decoy": is_decoy,
-                "contaminant": contaminant_val,
-                "peptides": peptides,
-                "peptide_counts": {
-                    "unique_sequences": peptide_count_unique,
-                    "total_sequences": peptide_count_total,
-                },
-                "feature_counts": {
-                    "unique_features": peptide_count_unique,
-                    "total_features": peptide_count_total,
-                },
-                "sequence_coverage": seq_coverage,
-                "molecular_weight": mol_weight,
-                "additional_scores": additional_scores or None,
-                "cv_params": None,
+    def _peptides_per_protein(self, row: dict, pg_accessions: list[str]) -> list[dict]:
+        """Per-protein peptide counts from ``Peptide counts (all)``, aligned with ``Protein IDs``."""
+        counts = str(row.get("Peptide counts (all)") or "").split(";")
+        if len(counts) != len(pg_accessions) or not all(count.strip().isdigit() for count in counts):
+            total = self._count(row, self._resolved.get("peptide_count_total", "Peptides")) or 0
+            counts = [str(total)] * len(pg_accessions)
+        return [{"protein_name": acc, "peptide_count": int(count)} for acc, count in zip(pg_accessions, counts)]
+
+    def _reporter_quantities(self, row, exp, ch_cols, channels, ri_offset) -> tuple:
+        """Collect one plex's primary and corrected reporter quantities.
+
+        ``channels`` pairs each label with its 0-based reporter column (its
+        position in the plex); ``ch_cols`` maps this experiment's column
+        numbers to its column names.
+        """
+        intensities: list[dict] = []
+        additional_intensities: list[dict] = []
+        identified = (safe_float(row.get(_column("MS/MS count", exp))) or 0) > 0
+        dropped_channels: list[str] = []
+        for channel_name, index in channels or []:
+            col_name = ch_cols.get(index + ri_offset)
+            if not col_name:
+                dropped_channels.append(channel_name)
+                continue
+            val = _positive(row.get(col_name))
+            # A plex-level identification covers only the channels the SDRF assigns there.
+            if val is None and not (identified and self._has_sample(exp, channel_name)):
+                continue
+            intensities.append({"label": channel_name, "intensity": val})
+            additional_intensities.extend(self._corrected_reporter(row, col_name, channel_name, val))
+        return intensities, additional_intensities, dropped_channels
+
+    @staticmethod
+    def _corrected_reporter(row, col_name: str, channel_name: str, val: Optional[float]) -> list[dict]:
+        """The channel's corrected reporter intensity, as an ``additional_intensities`` entry."""
+        corr_val = safe_float(row.get(col_name.replace("Reporter intensity", "Reporter intensity corrected")))
+        # Beside a missing reporter intensity, a zero is MaxQuant's sentinel.
+        if corr_val is None or (val is None and corr_val == 0):
+            return []
+        return [
+            {
+                "label": channel_name,
+                "intensities": [{"intensity_name": "reporter_intensity_corrected", "intensity_value": corr_val}],
             }
+        ]
 
-        # ── TMT/iTRAQ: one record per experiment, channels as intensities list ──
-        reporter_cols = intensity_cols.get("reporter", [])
-        if reporter_cols:
-            # Detect ri_offset from column names (0 vs 1 indexed)
-            ri_offset = 0 if any(re.match(r"Reporter intensity 0 ", c) for c in reporter_cols) else 1
-            # Group by experiment name
-            experiments: dict[str, dict[int, str]] = {}  # exp -> {col_idx: col_name}
-            for col in reporter_cols:
-                m = re.match(r"Reporter intensity (\d+) (.+)", col)
-                if m:
-                    ch_num = int(m.group(1))
-                    exp = m.group(2)
-                    experiments.setdefault(exp, {})[ch_num] = col
-            for exp, ch_cols in experiments.items():
-                intensities: list[dict] = []
-                additional_intensities: list[dict] = []
-                identified = (safe_float(row.get(f"MS/MS count {exp}")) or 0) > 0
-                channels = tmt_channels or []
-                dropped_channels: list[str] = []
-                for seq_idx, channel_name in enumerate(channels):
-                    col_idx = TMT_LABEL_TO_MQ_COL.get(str(channel_name).strip().upper())
-                    if col_idx is None:
-                        col_idx = seq_idx
-                    mq_col_num = col_idx + ri_offset
-                    col_name = ch_cols.get(mq_col_num)
-                    if not col_name:
-                        dropped_channels.append(str(channel_name))
-                        continue
-                    val = safe_float(row.get(col_name)) or 0.0
-                    # A plex-level identification covers only the channels the SDRF assigns there.
-                    if val > 0 or (identified and self._has_sample(exp, channel_name)):
-                        intensities.append({"label": channel_name, "intensity": val if val > 0 else None})
-                        corr_col = col_name.replace("Reporter intensity", "Reporter intensity corrected")
-                        corr_val = safe_float(row.get(corr_col))
-                        # Beside a missing reporter intensity, a zero is MaxQuant's sentinel.
-                        if corr_val is not None and (val > 0 or corr_val != 0):
-                            additional_intensities.append(
-                                {
-                                    "label": channel_name,
-                                    "intensities": [
-                                        {"intensity_name": "corrected_reporter_intensity", "intensity_value": float(corr_val)}
-                                    ],
-                                }
-                            )
-                self._warn_dropped_tmt_channels(exp, dropped_channels)
-                if intensities:
-                    records.append(_make_rec(self._runs_for(exp), intensities, additional_intensities))
-        else:
-            # ── LFQ: one record per run using "Intensity <run>" columns ──
-            for intensity_col in intensity_cols.get("intensity", []):
-                run_name = intensity_col.removeprefix("Intensity ")
-                intensity_val = safe_float(row.get(intensity_col)) or 0.0
-                if intensity_val <= 0:
-                    if (safe_float(row.get(f"MS/MS count {run_name}")) or 0) <= 0:
-                        continue
-                    # Global counts cannot establish identification in this unit.
-                    intensity_val = None
-                lfq_val = safe_float(row.get(f"LFQ intensity {run_name}"))
-                ibaq_val = safe_float(row.get(f"iBAQ {run_name}"))
-                if intensity_val is None:
-                    # Beside a missing intensity, zero LFQ and iBAQ are MaxQuant's sentinels.
-                    lfq_val, ibaq_val = lfq_val or None, ibaq_val or None
-                extra_vals = []
-                if lfq_val is not None:
-                    extra_vals.append({"intensity_name": "lfq", "intensity_value": float(lfq_val)})
-                if ibaq_val is not None:
-                    extra_vals.append({"intensity_name": "ibaq", "intensity_value": float(ibaq_val)})
-                add_int = [{"label": "LFQ", "intensities": extra_vals}] if extra_vals else []
-                records.append(
-                    _make_rec(
-                        self._runs_for(run_name),
-                        [{"label": "LFQ", "intensity": intensity_val}],
-                        add_int,
-                    )
-                )
-
+    def _tmt_records(self, row, reporter_cols, channels, make_rec) -> list[dict]:
+        """Expand a protein group over reporter experiments."""
+        records: list[dict] = []
+        # Group by experiment name
+        experiments: dict[str, dict[int, str]] = {}  # exp -> {col_idx: col_name}
+        for col in reporter_cols:
+            m = _REPORTER_EXPERIMENT.fullmatch(col)
+            experiments.setdefault(m.group(2) or "", {})[int(m.group(1))] = col
+        # Detect ri_offset from column numbers (0 vs 1 indexed)
+        ri_offset = 0 if any(0 in ch_cols for ch_cols in experiments.values()) else 1
+        for exp, ch_cols in experiments.items():
+            intensities, additional_intensities, dropped_channels = self._reporter_quantities(
+                row, exp, ch_cols, channels, ri_offset
+            )
+            self._warn_dropped_tmt_channels(exp, dropped_channels)
+            if intensities:
+                records.append(make_rec(exp, intensities, additional_intensities))
         return records
+
+    def _multiplet_records(self, row, experiments: list[str], make_rec) -> list[dict]:
+        """Expand a protein group over SILAC experiments: one label per SDRF sample, with its ratios as numerator."""
+        records: list[dict] = []
+        for exp in experiments:
+            identified = (safe_float(row.get(_column("MS/MS count", exp))) or 0) > 0
+            intensities: list[dict] = []
+            additional_intensities: list[dict] = []
+            for letter, label in self._multiplet.items():
+                if self._run_labels and not self._has_sample(exp, label):
+                    continue
+                value = safe_float(row.get(_column(f"Intensity {letter}", exp))) or 0.0
+                if value <= 0 and not identified:
+                    continue
+                intensities.append({"label": label, "intensity": value if value > 0 else None})
+                ratios = ratio_entries(row, self._multiplet, letter, exp)
+                if ratios:
+                    additional_intensities.append({"label": label, "intensities": ratios})
+            if intensities:
+                records.append(make_rec(exp, intensities, additional_intensities))
+        return records
+
+    def _lfq_records(self, row, intensity_cols, make_rec) -> list[dict]:
+        """Expand a protein group over LFQ experiments."""
+        records: list[dict] = []
+        # ── LFQ: one record per run using "Intensity <run>" columns ──
+        for intensity_col in intensity_cols.get("intensity", []):
+            run_name = _intensity_experiment(intensity_col)
+            intensity_val = _positive(row.get(intensity_col))
+            # Global counts cannot establish identification in this unit.
+            if intensity_val is None and (safe_float(row.get(_column("MS/MS count", run_name))) or 0) <= 0:
+                continue
+            records.append(
+                make_rec(
+                    run_name, [{"label": "LFQ", "intensity": intensity_val}], self._lfq_additional_intensities(row, run_name)
+                )
+            )
+        return records
+
+    @staticmethod
+    def _lfq_additional_intensities(row, experiment: str) -> list[dict]:
+        """The experiment's ``LFQ intensity``, ``iBAQ`` and spectral count.
+
+        A 0 ``LFQ intensity`` or ``iBAQ`` is MaxQuant's value for one it did not
+        compute and is left out; ``MS/MS count <experiment>`` (razor and unique
+        peptide spectra) is a count, kept when 0.
+        """
+        columns = (("lfq", _column("LFQ intensity", experiment)), ("ibaq", _column("iBAQ", experiment)))
+        values = [(name, _positive(row.get(column))) for name, column in columns]
+        values.append(("spectral_count", safe_float(row.get(_column("MS/MS count", experiment)))))
+        extra_vals = [{"intensity_name": name, "intensity_value": value} for name, value in values if value is not None]
+        return [{"label": "LFQ", "intensities": extra_vals}] if extra_vals else []

@@ -16,6 +16,8 @@ from qpx.converters.channel_labels import (
     resolve_channel_labels,
 )
 from qpx.converters.openms_consensus.feature_adapter import to_modifications, to_proforma
+from qpx.converters.quantms_msstats.queries import _NORMALIZED_SQL
+from qpx.converters.utils import canonical_accession
 from qpx.core.files import run_file_stem
 from qpx.core.sdrf import validate_sdrf_data_files
 from qpx.core.sql import escape_path, sql_build, validate_identifier, validate_table
@@ -47,13 +49,28 @@ def _run_alias_key(value: object) -> str:
     return run_file_stem(basename).lower()
 
 
+def _register_run_aliases(row: dict, run_file_name: str, alias_to_run: dict[str, str]) -> None:
+    """Register SDRF run aliases, rejecting ambiguous mappings."""
+    for column in _RUN_ALIAS_COLUMNS:
+        value = row.get(column)
+        if value is None or pd.isna(value) or not str(value).strip():
+            continue
+        key = _run_alias_key(value)
+        if not key:
+            continue
+        existing = alias_to_run.get(key)
+        if existing is not None and existing != run_file_name:
+            raise ValueError(f"SDRF run alias {key!r} maps to both {existing!r} and {run_file_name!r}")
+        alias_to_run[key] = run_file_name
+
+
 def _split_proteins(values: Iterable[str]) -> list[str]:
     """Return distinct protein accessions in deterministic source order."""
     accessions: list[str] = []
     seen: set[str] = set()
     for raw in values:
         for value in str(raw).split(";"):
-            accession = value.strip()
+            accession = canonical_accession(value.strip())
             if accession and accession not in seen:
                 seen.add(accession)
                 accessions.append(accession)
@@ -152,7 +169,7 @@ class QuantmsMsstatsFeatureAdapter(BaseConverter):
                 path=safe_path,
             )
         )
-        count = self._conn.execute("SELECT count(*) FROM _msstats_input").fetchone()[0]
+        count = self._conn.execute("SELECT count(*) FROM _msstats_input").fetchall()[0][0]
         if count == 0:
             raise ValueError("QuantMS MSstats input contains no data rows")
         self.logger.info("Loaded %d QuantMS MSstats rows from %s", count, path)
@@ -217,17 +234,7 @@ class QuantmsMsstatsFeatureAdapter(BaseConverter):
             seen_pairs[pair] = sample
             valid_pairs.append({"run_file_name": run_file_name, "label": label})
 
-            for column in _RUN_ALIAS_COLUMNS:
-                value = row.get(column)
-                if value is None or pd.isna(value) or not str(value).strip():
-                    continue
-                key = _run_alias_key(value)
-                if not key:
-                    continue
-                existing = alias_to_run.get(key)
-                if existing is not None and existing != run_file_name:
-                    raise ValueError(f"SDRF run alias {key!r} maps to both {existing!r} and {run_file_name!r}")
-                alias_to_run[key] = run_file_name
+            _register_run_aliases(row, run_file_name, alias_to_run)
 
         if not alias_to_run:
             raise ValueError("SDRF input contains no usable run aliases")
@@ -350,32 +357,7 @@ class QuantmsMsstatsFeatureAdapter(BaseConverter):
             order_expr = "1"
 
         query = sql_build(
-            """
-            CREATE OR REPLACE TEMP TABLE _normalized AS
-            SELECT trim(CAST(m.$protein AS VARCHAR)) AS protein_raw,
-                   trim(CAST(m.$peptide AS VARCHAR)) AS peptide_raw,
-                   p.sequence,
-                   p.peptidoform,
-                   TRY_CAST(m.$charge AS SMALLINT) AS charge,
-                   COALESCE(rr.run_file_name, ru.run_file_name) AS run_file_name,
-                   rr.run_file_name AS reference_file,
-                   ru.run_file_name AS run_file,
-                   TRY_CAST(m.$intensity AS FLOAT) AS intensity,
-                   $rt_expr AS rt,
-                   $scan_expr AS scan_number,
-                   $reference_expr AS reference_raw,
-                   $label_expr AS intensity_label,
-                   $order_expr AS channel_order,
-                   count(DISTINCT trim(CAST(m.$protein AS VARCHAR)))
-                     OVER (PARTITION BY p.sequence) = 1
-                     AND NOT contains(trim(CAST(m.$protein AS VARCHAR)), ';') AS is_unique
-            FROM _msstats_input m
-            LEFT JOIN _run_aliases rr ON rr.alias_key = $reference_key
-            LEFT JOIN _run_aliases ru ON ru.alias_key = $run_key
-            LEFT JOIN _peptide_lookup p
-              ON p.peptide_raw = trim(CAST(m.$peptide AS VARCHAR))
-            $channel_join
-            """,
+            _NORMALIZED_SQL,
             protein=protein,
             peptide=peptide,
             charge=charge,
@@ -419,7 +401,7 @@ class QuantmsMsstatsFeatureAdapter(BaseConverter):
                    )
             FROM _normalized
             """
-        ).fetchone()
+        ).fetchall()[0]
         if invalid:
             raise ValueError(f"{invalid} of {total} QuantMS MSstats rows contain invalid required values")
         if unresolved:
@@ -436,7 +418,7 @@ class QuantmsMsstatsFeatureAdapter(BaseConverter):
               ON v.run_file_name = n.run_file_name AND v.label = n.intensity_label
             WHERE v.run_file_name IS NULL
             """
-        ).fetchone()
+        ).fetchall()[0]
         if count:
             raise ValueError(f"{count} QuantMS MSstats rows have no SDRF sample for run {run_file_name!r} and label {label!r}")
 
@@ -450,7 +432,7 @@ class QuantmsMsstatsFeatureAdapter(BaseConverter):
                 HAVING count(DISTINCT intensity) > 1
             )
             """
-        ).fetchone()[0]
+        ).fetchall()[0][0]
         if conflict_count:
             raise ValueError(f"{conflict_count} Feature/channel group(s) contain conflicting intensity values")
 
@@ -463,7 +445,7 @@ class QuantmsMsstatsFeatureAdapter(BaseConverter):
                 HAVING count(DISTINCT reference_raw) FILTER (WHERE reference_raw IS NOT NULL) > 1
             )
             """
-        ).fetchone()[0]
+        ).fetchall()[0][0]
         if location_count:
             raise ValueError(
                 f"{location_count} Feature group(s) collapse distinct Reference values; "
@@ -505,7 +487,6 @@ class QuantmsMsstatsFeatureAdapter(BaseConverter):
         with FeatureWriter(
             output_path,
             creator=creator,
-            compression=self._compression,
             batch_size=chunksize,
             identity_composite=FEATURE_IDENTITY_COMPOSITE,
         ) as writer:

@@ -14,6 +14,7 @@ from qpx.core.data import (
     RunSchema,
     SampleSchema,
     ViewSchema,
+    XicSchema,
 )
 from tests.conftest import _placeholder
 
@@ -27,6 +28,7 @@ ALL_SCHEMAS = [
     DatasetSchema,
     OntologySchema,
     ProvenanceSchema,
+    XicSchema,
 ]
 
 
@@ -151,6 +153,62 @@ def test_schema_validation():
     assert any("anchor_protein" in e for e in errors)
 
 
+def test_run_with_only_required_columns_is_valid():
+    """Run columns the spec does not require may be absent (bigbio/qpx#356)."""
+    arrow = RunSchema.get_arrow_schema()
+    keep = ["run_accession", "run_file_name", "samples"]
+    sample = {"sample_accession": "s1", "label": "LFQ", "biological_replicate": None, "technical_replicate": None}
+    table = pa.Table.from_pylist(
+        [{"run_accession": "r1", "run_file_name": "r1", "samples": [sample]}],
+        schema=pa.schema([arrow.field(name) for name in keep]),
+    )
+    for strict in (False, True):
+        assert not RunSchema.validate_full(table, strict=strict).issues
+
+
+def test_mz_and_psm_with_optional_columns_absent():
+    """Mz and PSM columns may be absent in both validation modes (bigbio/qpx#356)."""
+    cases = [
+        (
+            MzSchema,
+            {
+                "run_file_name",
+                "scan",
+                "inverse_ion_mobility",
+                "drift_time",
+                "compensation_voltage",
+                "ion_injection_time",
+                "precursors",
+                "ion_mobility_array",
+                "ion_mobility_array_unit",
+                "cv_params",
+            },
+        ),
+        (
+            PsmSchema,
+            {
+                "mz_array",
+                "intensity_array",
+                "charge_array",
+                "ion_type_array",
+                "ion_mobility_array",
+                "ion_mobility",
+                "compensation_voltage",
+                "cross_links",
+            },
+        ),
+    ]
+    for schema_class, dropped in cases:
+        fields = [f for f in schema_class.get_arrow_schema() if f.name not in dropped]
+        arrays = {
+            f.name: (pa.nulls(1, type=f.type) if f.nullable else pa.array([_placeholder(f.type)], type=f.type)) for f in fields
+        }
+        table = pa.table(arrays, schema=pa.schema(fields))
+        for strict in (False, True):
+            issues = schema_class.validate_full(table, strict=strict).issues
+            assert not any(issue.check == "missing_column" for issue in issues)
+
+
 def test_all_schemas_have_valid_primary_keys():
     """Every schema has a _primary_key tuple whose fields exist in the schema."""
     for schema_inst in ALL_SCHEMAS:
@@ -241,3 +299,32 @@ def test_feature_schema_peptide_qvalue():
     qval = schema.field("peptide_qvalue")
     assert qval.type == pa.float64()
     assert qval.nullable is True
+
+
+def test_missing_nullable_column_says_it_must_be_present():
+    kept = [field for field in FeatureSchema.get_arrow_schema() if field.name != "modifications"]
+    table = pa.table({field.name: pa.nulls(1, type=field.type) for field in kept}, schema=pa.schema(kept))
+    messages = [issue.message for issue in FeatureSchema.validate_full(table).issues if issue.check == "missing_column"]
+    assert messages == ["Missing column: modifications (its values may be null, but the column must be present)"]
+
+
+def test_run_samples_without_the_later_nullable_members_stay_valid():
+    """A 1.1 or 1.2 run view has no samples[].channel_role or mixture; a required member stays required."""
+    written = pa.struct(
+        [
+            ("sample_accession", pa.string()),
+            ("label", pa.string()),
+            ("biological_replicate", pa.int32()),
+            ("technical_replicate", pa.int32()),
+        ]
+    )
+    expected = RunSchema.get_arrow_schema().field("samples").type
+
+    def type_issues(samples_type):
+        table = pa.table({"run_accession": ["r"], "run_file_name": ["r"], "samples": pa.nulls(1, type=pa.list_(samples_type))})
+        return [issue for issue in RunSchema.validate_full(table).issues if issue.check == "type_mismatch"]
+
+    assert expected.value_type.num_fields > written.num_fields
+    assert type_issues(written) == []
+    assert type_issues(pa.struct(list(written)[1:])) != []
+    assert type_issues(pa.struct([*written, ("unknown", pa.string()), ("other", pa.string()), ("more", pa.string())])) != []
